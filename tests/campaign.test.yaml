@@ -1,0 +1,109 @@
+# Campaign pack for the test suite: fictional copy, every feature on.
+# tests/conftest.py points HARVEY_CAMPAIGN_FILE here, so a developer's own
+# campaign.local.yaml never changes what the tests see.
+features:
+  # Find new people through Context.dev's people search (`harvey discover-leads`).
+  # Needs CONTEXT_DEV_API_KEY. Spends Context credits (capped in .env).
+  lead_discovery: true
+  # Stage contacts exported from your CRM as concepts in the Outbox
+  # (`harvey stage-crm-contacts`). Nothing is sent without your approval.
+  crm_outbox: true
+  # Turn CRM funding-watch snapshots into research (`harvey funding-intake`).
+  funding_intake: true
+  # Daily public research into HR changes (`harvey hr-daily`, dashboard runtime).
+  hr_research: true
+  # First emails built from one sourced signal (see copy: below).
+  permission_campaign: true
+  # Follow-ups drafted when due, into the Outbox for review (send-only mode).
+  follow_ups: true
+
+operator:
+  # Your own time zone: daily research batches, budgets and reports use it.
+  timezone: "Asia/Shanghai"
+
+# The name campaign emails sign with. Blank → the first word of persona.name.
+signature: "Alex"
+
+crm:
+  # A funding-watch handoff is accepted only from this source and workspace.
+  funding_source: "example_crm_fundingwatch"
+  workspace_id: "workspace"
+  workspace_slug: "example"
+  workspace: "Example Workspace"
+  lead_sources: ["MANUAL", "FUNDING"]
+
+# Who lead discovery looks for. Each query is
+# "{title} at a {sector} ({size}) in {country}".
+discovery:
+  titles: ["Head of Operations", "COO", "VP Operations"]
+  sectors: ["logistics company", "e-commerce company"]
+  countries: {"United States": "US", "United Kingdom": "GB", "Netherlands": "NL"}
+  more_titles: ["Head of Logistics", "Director of Fulfilment"]
+  more_sectors: ["freight forwarder", "warehouse operator", "parcel carrier"]
+  priority: ["United Kingdom"]
+  company_size: "50-500 employees"
+  # A company counts only when its homepage contains one of these (regex words).
+  sector_words: [logistics, shipping, freight, warehouse, "fulfil(?:l)?ment", "e-?commerce", "online store", retail]
+  # Titles accepted on top of senior HR leaders (regex). Blank: none.
+  more_title_pattern: '(?:head|vp|director) of operations|\bcoo\b|chief operating officer'
+
+# The words of the signal-hook first emails (features.permission_campaign).
+# {company}, {title}, {plan_offer}, {roles} and {country} are filled in.
+copy:
+  plan_offer: "a 30-day starter plan for growing teams"
+  teams:
+    - key: compliance
+      pattern: 'complian|\brisk\b|\baml\b|\bkyc\b|fraud|regulat|legal|audit'
+      label: compliance
+      pain: "Compliance hires need to know your controls from week one."
+      offer: "a compliance starter checklist"
+    - key: engineering
+      pattern: 'engineer|developer|\bdevops\b|\bsre\b|platform|data scien'
+      label: engineering
+      pain: "New engineers often lose their first weeks waiting for access and context."
+      offer: "a starter checklist for engineers"
+    - key: sales
+      pattern: '\bsales\b|account exec|business develop|\bsdr\b|\bbdr\b'
+      label: sales
+      pain: "Every week a new sales hire spends ramping up is a week without pipeline."
+      offer: "a ramp-up plan for new sales hires"
+    - key: support
+      pattern: 'support|customer success|customer service|operations|\bops\b'
+      label: customer support and operations
+      pain: "New support people often answer customers before they know the product well."
+      offer: "a starter checklist for support teams"
+  hire_roles: 10
+  hire_pain: "When a team hires at this pace, good candidates often have several offers."
+  hire_product: "Example Product keeps the whole process in one place."
+  hire_offer_raise: "a plan for the first six months after a raise"
+  hire_offer_pace: "a plan for teams growing at this pace"
+  abroad_offer: "a checklist for starting a team in a new country"
+  abroad_pain: "Starting a team in another country is hard to get right."
+  asks: ["Want me to send it over?", "Should I send it your way?", "Want a copy?"]
+  generic:
+    - "When a team grows fast, the people who joined last often don't know how things work yet. We wrote {plan_offer}."
+    - "Growing teams often lose time in the first weeks of every new hire. We wrote {plan_offer}."
+  founder: "Founders usually feel it first when a team grows fast. We wrote {plan_offer}."
+  generic_subjects: ["growing the team", "new hires at {company}"]
+  new_leader_subject: "your first 90 days"
+  new_leader_opener: "Congrats on the new role at {company}. The first months as {title} are usually busy. We wrote {plan_offer}."
+
+# Follow-ups (features.follow_ups). Step 2 nudges, step 3 switches the angle,
+# step 4 is a last note. {thing}, {company} and {topic} are filled in.
+follow_ups:
+  # Which signal a first email used, read back from its words (all must appear).
+  markers:
+    new_leader: ["Congrats on the new role"]
+    "hire:funding": ["raised new funding", "Example Product"]
+    "hire:roles": ["open roles right now"]
+    team: ["is hiring", "people in"]
+    funding: ["raised new funding"]
+  things: ["checklist", "ramp-up plan"]
+  default_thing: "starter plan"
+  nudge: ["Bumping this in case it got buried. The {thing} is ready if it's useful.", "Want me to send it?"]
+  to_hire: ["A different angle: if hiring is the bigger job at {company} right now, Example Product can help there too.", "Would that be more useful?"]
+  to_onboard: ["A different angle: once those hires start, their first weeks decide how fast they are useful. We wrote a plan for that too.", "Want that one instead?"]
+  last_note: "I'll leave it here. If {topic} comes up later, reply to this thread and I'll send the {thing} over."
+
+funding:
+  capability: "one relevant confirmed product capability"

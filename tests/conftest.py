@@ -8,9 +8,16 @@ and ``@pytest.mark.real_claude_cli`` tests use the real installed CLI. This
 lives in tests/ only; the shipped package has no way to skip the check.
 """
 
-import pytest
+import os
+from pathlib import Path
 
-from harvey import claude_runtime
+# Before any harvey module reads the campaign pack at import time: the tests'
+# own fictional pack, never a developer's campaign.local.yaml.
+os.environ["HARVEY_CAMPAIGN_FILE"] = str(Path(__file__).with_name("campaign.test.yaml"))
+
+import pytest  # noqa: E402
+
+from harvey import claude_runtime  # noqa: E402
 
 FAKE_HELP = "\n".join(f"  {flag} <value>   test" for flag in claude_runtime.REQUIRED_FLAGS)
 
@@ -50,3 +57,15 @@ import harvey.humanize  # noqa: E402
 def _no_installed_humanizer(monkeypatch, tmp_path):
     """Tests never pick up the operator's real ~/.claude Humanizer skill."""
     monkeypatch.setattr(harvey.humanize, "SKILL_PATH", tmp_path / "no-humanizer.md")
+    monkeypatch.delenv("HARVEY_HUMANIZER_SKILL", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_job_board_fetch(monkeypatch):
+    """Signal hooks read a company's job board; tests never reach the web."""
+    import harvey.signal_hooks as hooks
+
+    async def offline(url):
+        return ""
+
+    monkeypatch.setattr(hooks, "_fetch_page", offline)

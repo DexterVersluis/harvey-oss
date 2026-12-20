@@ -54,4 +54,4 @@ include = ["harvey*"]
 # The dashboard's HTML/CSS/JS are real files served from disk, and its fonts
 # are vendored so a local tool renders correctly with the network off.
 [tool.setuptools.package-data]
-harvey = ["web/*", "web/fonts/*"]
+harvey = ["web/*", "web/fonts/*", "campaign.example.yaml"]
