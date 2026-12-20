@@ -1,0 +1,10 @@
+# gitleaks configuration: the default rules, plus an allowlist of fictional
+# test values. Run: gitleaks git . (whole history) or gitleaks dir . (files).
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fictional Precleared keys in upstream Harvey's tests (never real)"
+regexTarget = "secret"
+regexes = ['''^pc_live_secret123$''', '''^pc_live_Zq8vN3kW1xR7tB5yM2$''']
+paths = ['''^tests/test_precleared[a-z_]*\.py$''']

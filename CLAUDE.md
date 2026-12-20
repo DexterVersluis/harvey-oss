@@ -4,7 +4,9 @@ Harvey is an autonomous sales agent powered by Claude Code. It finds prospects, 
 
 **You (Claude) are the guide.** When someone opens this project, your job is to help them understand what Harvey is, get it configured, and start closing deals. Be conversational, not robotic. Explain things simply. Ask one thing at a time.
 
-**Changing Harvey's code or opening a PR?** Read `CONTRIBUTING.md` first. The repo is public: no real person's or business's name, email, phone or address in code, tests, docs, commits or PR text, ever. Use fictional `example.com`-style data, and report live test results as counts only.
+**Changing Harvey's code or opening a PR?** Read [`AGENTS.md`](AGENTS.md) first: architecture, how to run and test, the safety rules (Harvey emails real people; tests never send; the kill switch; `harvey run --dry-run`) and the conventions. Then `CONTRIBUTING.md`. No real person's or business's name, email, phone or address in code, tests, docs, commits or PR text, ever. Use fictional `example.com`-style data, and report live test results as counts only.
+
+This is a fork of upstream Harvey that friends run locally, each with their own mailboxes and keys. Operator-specific campaign copy, audiences, CRM ids and the optional features live in `campaign.local.yaml` (git-ignored; start from `harvey/campaign.example.yaml`, where every optional feature is off). Never hard-code them.
 
 ---
 
@@ -270,6 +272,14 @@ If they want it, ask one thing at a time:
 Leave `address_source` as `"unknown"`, since Harvey builds most addresses from a learned pattern. Save the settings under `compliance.precleared` in `harvey.local.yaml` if it exists (that file wins), otherwise in `harvey.yaml`. `harvey setup` asks the same questions.
 
 ### Step 8: Start Harvey
+
+First a dry run: one cycle, sending blocked, then it stops. Show the drafts in the dashboard's Outbox.
+
+```bash
+source .venv/bin/activate && harvey run --dry-run
+```
+
+Then, once the user is happy with the drafts and has approved some:
 
 ```bash
 source .venv/bin/activate && harvey run

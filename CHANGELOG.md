@@ -7,6 +7,21 @@ minor versions can still change behaviour.
 
 ## [Unreleased]
 
+### Fork (shared between friends, from upstream `4237f07`)
+
+- **Several Gmail and Microsoft 365 mailboxes** in one install, with
+  cross-provider sender matching (Google-hosted recipients get a Microsoft
+  sender and the other way round), checked again at send time.
+- **Microsoft 365 reply threading**, a configurable local sign-in port and
+  named auth profiles.
+- **Follow-ups drafted when due**, out-of-office aware; **relationship holds**.
+- **Campaign pack** (`campaign.local.yaml`, from `harvey/campaign.example.yaml`):
+  operator copy, audience, CRM ids and time zone out of the code; optional
+  features (Context.dev discovery, CRM contacts, funding and HR research,
+  signal-led first emails, follow-ups) off by default.
+- **`harvey run --dry-run`**: one cycle with sending blocked at the Sender and
+  at every mail provider.
+
 ### Added
 
 - **Scavio discovery providers** (`scavio_maps`, `scavio_search`). Google Maps

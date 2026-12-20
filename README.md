@@ -33,8 +33,151 @@ confirmed signals, searching contacts, and the same screen in dark mode:
 
 ---
 
+## About this fork
+
+This is a fork of [Harvey](https://github.com/ethanplusai/harvey) by Ethan
+Rogers (MIT), taken from upstream `main` at `4237f07` on 27 Oct 2026, plus the
+changes listed below. It is shared between friends as a tool each person runs
+**on their own machine, with their own mailboxes, keys and data**. Nobody hosts
+anything for you, and nothing you set up here is visible to anyone else.
+
+Upstream has since been renamed and relicensed; this fork stays on the MIT
+code it started from. The original licence and copyright are in
+[LICENSE](LICENSE).
+
+### What's different from upstream Harvey
+
+- **Several mailboxes in one install.** Connect any number of Gmail and
+  Microsoft 365 accounts; Harvey shares the work across them and keeps each
+  conversation on the account that started it. [Shared mailboxes](docs/shared-mailboxes.md).
+- **Cross-provider sending.** Harvey looks up the recipient's mail host and
+  sends Google-hosted recipients from a Microsoft mailbox and Microsoft-hosted
+  ones from Gmail, because same-provider mail landed in spam in an inbox
+  placement test. Checked again at send time.
+- **Microsoft 365 threading.** Replies and follow-ups stay in the recipient's
+  thread; local sign-in port and named auth profiles for several tenants.
+- **Follow-ups drafted when they're due**, not all at once: working-day gaps,
+  a fresh signal if there is one, and out-of-office return dates respected.
+  Every follow-up still waits in the Outbox for your approval.
+- **Relationship holds.** A list of domains Harvey never contacts (customers,
+  partners, open deals), checked at discovery and again at send time.
+- **`harvey run --dry-run`.** One full cycle with sending blocked, then stop.
+- **Optional features, off by default**, for people who want them: people
+  discovery through Context.dev, staging contacts from a CRM export, funding
+  and HR-change research, and signal-led first emails. They live in a
+  campaign pack (`campaign.local.yaml`), described in
+  [Optional features](#optional-features-the-campaign-pack).
+
+## Quickstart for a friend
+
+You need: Python 3.11 or newer, [Claude Code](https://claude.com/claude-code)
+logged in with a Pro or Max plan (`claude login`), and a mailbox to send from.
+Use a **separate sending domain**, never your main one: cold email can hurt a
+domain's reputation.
+
+**1. Install**
+
+```bash
+git clone <repo-url> harvey     # the link you were given
+cd harvey
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .
+python -m playwright install chromium   # optional: LinkedIn prospecting
+```
+
+On macOS, if `python3 --version` says 3.9, install a newer one first
+(`brew install python@3.13`) and use `python3.13` above.
+
+**2. Add your keys**
+
+```bash
+cp .env.example .env
+```
+
+Open `.env` and fill in one mailbox option and at least one email verifier
+(`REOON_API_KEY` has the biggest free tier). Without a verifier every found
+address stays a "guess" and is never sent to. Every variable is explained in
+the file.
+
+**3. Teach Harvey your product**
+
+```bash
+harvey train https://your-company.example
+```
+
+This writes `harvey.local.yaml` (git-ignored) with your product, your target
+customers and your persona. Check that `persona.name` and `persona.email` are
+**you and your sending mailbox**.
+
+**4. Connect your own mailbox**
+
+- Google Workspace / Gmail: put `GMAIL_CLIENT_ID` and `GMAIL_CLIENT_SECRET` in
+  `.env` (the steps are in the file), set `channels.email.provider: gmail` in
+  `harvey.local.yaml`, then:
+
+  ```bash
+  harvey gmail auth    # one-time browser sign-in
+  harvey gmail test
+  ```
+
+- Microsoft 365: follow [docs/microsoft365.md](docs/microsoft365.md), set
+  `channels.email.provider: microsoft`, then `harvey microsoft auth` and
+  `harvey microsoft test`.
+
+- More than one mailbox: see [docs/shared-mailboxes.md](docs/shared-mailboxes.md)
+  (`harvey mailboxes add ...`).
+
+Warm a new mailbox up for 2-4 weeks before cold email ([Warmup](#warmup-with-trulyinbox)).
+
+**5. Dry run**
+
+```bash
+harvey sending pause      # belt and braces: the kill switch on
+harvey signals --confirm free
+harvey discover           # free OpenStreetMap source, no account needed
+harvey run --dry-run      # one cycle, nothing is sent
+harvey dashboard          # open the private link it prints
+```
+
+The dry run finds and profiles companies and drafts emails, then stops. Look
+at the drafts in the dashboard's **Outbox**. Nothing has been sent: sending is
+blocked for the whole dry run, and every draft waits for your approval anyway.
+
+**6. First send**
+
+When the drafts read well, approve one or two in the Outbox (or
+`harvey outbox --approve <id>`), then:
+
+```bash
+harvey sending resume
+harvey run
+```
+
+Harvey sends only approved email, within your daily limit, quiet hours and
+each recipient's working hours, and stops a sequence the moment anyone at that
+company replies. `harvey sending pause` stops everything at once.
+
+### Optional features: the campaign pack
+
+The core of Harvey needs none of this. The optional features (Context.dev
+people discovery, CRM contacts, funding and HR-change research, signal-led
+first emails, drafted follow-ups) read their audience, wording and switches
+from a campaign pack:
+
+```bash
+cp harvey/campaign.example.yaml campaign.local.yaml
+```
+
+`campaign.local.yaml` is git-ignored. Every feature in it is off until you set
+it to `true`; each one says what it needs and what it may spend. Write the copy
+in your own words, about what your product really does.
+
+---
+
 ## Table of contents
 
+- [About this fork](#about-this-fork)
+- [Quickstart for a friend](#quickstart-for-a-friend)
 - [Why the subscription thing matters](#why-the-subscription-thing-matters)
 - [What Harvey actually does](#what-harvey-actually-does)
 - [Quick start](#quick-start)
@@ -117,7 +260,7 @@ Profiling and outbox draining ride along on **every** cycle regardless, because 
 ### Easiest: let Claude set it up
 
 ```bash
-git clone https://github.com/ethanplusai/harvey.git
+git clone <repo-url> harvey
 cd harvey
 claude
 ```
@@ -158,7 +301,7 @@ above on macOS or Windows. On a remote Linux host, reach the dashboard through
 an SSH tunnel rather than exposing its port to the network.
 
 ```bash
-git clone https://github.com/ethanplusai/harvey.git
+git clone <repo-url> harvey
 cd harvey
 
 # Create the credentials file only if you do not already have one.
@@ -628,6 +771,16 @@ and should not be imported as an outreach list. The dashboard's prospect CSV
 download follows the same policy; `?all=true` selects its raw export.
 
 
+## Shared Gmail and Microsoft mailboxes
+
+Use one dashboard and prospect database with multiple Gmail and Microsoft 365
+accounts. All active senders join every campaign; recipient MX hosting guides
+Google/Microsoft sender matching, and each conversation keeps its assigned account.
+Outbox approval, opt-outs, inbox-read holds and daily limits apply across the pool.
+
+Existing installations require an offline state upgrade before restarting the new
+version. See [shared mailbox setup, matching and recovery](docs/shared-mailboxes.md).
+
 ## Using a ChatGPT plan instead (Codex)
 
 Claude is the default and needs no change. If you'd rather spend a ChatGPT plan (Plus, Pro, Business, …), Harvey can think through the [Codex CLI](https://developers.openai.com/codex) instead — still a subscription, never per-token API billing.
@@ -809,7 +962,8 @@ See [CHANGELOG.md](CHANGELOG.md). Current release: **0.2.1**.
 
 ## License
 
-MIT
+MIT. Harvey was created by Ethan Rogers ([upstream](https://github.com/ethanplusai/harvey));
+this fork keeps the original [LICENSE](LICENSE) and copyright.
 
 TrulyInbox links in this project are affiliate links: the maintainer may earn a commission, at no extra cost to you.
 
