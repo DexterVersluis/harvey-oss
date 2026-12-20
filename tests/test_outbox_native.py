@@ -441,6 +441,26 @@ async def test_bounce_marks_invalid_and_kill_switch(state):
 
 
 @pytest.mark.asyncio
+async def test_bounce_without_message_id_matches_the_named_address(state):
+    # Exchange NDRs carry no usable In-Reply-To, only the failed address.
+    pid = await seed_prospect(state, status="contacted")
+    item_id = await state.add_outbox_item(
+        prospect_id=pid, to_email="jane@acme.com", subject="s",
+        body="b", send_at=_now_iso(), status="approved", step=1,
+    )
+    await state.update_outbox_item(item_id, status="sent", message_id="<m1@x>", sent_at=_now_iso())
+    provider = FakeProvider()
+    provider.inbound = [InboundMessage(
+        provider_id="b2", from_email="postmaster@outlook.com",
+        subject="Undeliverable: Delivery Status Notification (Failure)",
+        body="Your message to Jane@acme.com couldn't be delivered.", is_bounce=True,
+    )]
+    await make_handler(state, provider)._run_native()
+    prospect = await state.get_prospect(pid)
+    assert (prospect.email_status, prospect.status) == ("invalid", "bounced")
+
+
+@pytest.mark.asyncio
 async def test_inbound_dedup(state):
     await seed_prospect(state, status="contacted")
     provider = FakeProvider()

@@ -14,6 +14,7 @@ def _utcnow() -> datetime:
 class Message(BaseModel):
     sender: str  # "harvey" or "prospect"
     content: str
+    source_id: str = ""
     timestamp: datetime = Field(default_factory=_utcnow)
 
 
@@ -34,6 +35,7 @@ class Conversation(BaseModel):
     id: str
     prospect_id: str
     campaign_id: str = ""
+    mailbox_id: str = ""
     channel: str = "email"
     thread: list[Message] = Field(default_factory=list)
     intent: str = ""  # interested/objection/not_interested/ooo/wrong_person
@@ -43,7 +45,7 @@ class Conversation(BaseModel):
     updated_at: datetime = Field(default_factory=_utcnow)
 
     def thread_json(self) -> str:
-        return json.dumps([m.model_dump(mode="json") for m in self.thread])
+        return json.dumps([m.model_dump(mode="json", exclude_defaults=True) for m in self.thread])
 
     @classmethod
     def thread_from_json(cls, data: str | None) -> list[Message]:

@@ -10,7 +10,7 @@ sending domain while nobody's watching.
 import html
 import logging
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from harvey.brain import Brain, BrainUnavailable
 from harvey.config import (
@@ -33,6 +33,7 @@ logger = logging.getLogger("harvey.handler")
 
 KILL_SWITCH_KEY = "sending_paused"
 BOUNCE_COUNT_KEY = "bounce_count"
+EMAIL_IN_TEXT = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # Kill switch only engages after this many sends (a tiny sample lies).
 MIN_SENDS_FOR_KILL_SWITCH = 10
 
@@ -247,7 +248,11 @@ def conversation_history(thread, prospect_name: str) -> str:
     return "\n".join([note] + [b for i, b in enumerate(blocks) if i in kept])
 
 
-class Handler:
+from harvey.mail_flow import MailboxHandler
+from harvey.mailboxes import MailboxService
+
+
+class Handler(MailboxHandler):
     def __init__(
         self,
         brain: Brain,
@@ -260,12 +265,17 @@ class Handler:
         self.config = config
         self.instantly = InstantlyClient(env.instantly_api_key)
         self.provider = get_mail_provider(config, env)
+        self.mailboxes = MailboxService(state,config,env)
+        self.multi_mode = False
+        self._mailbox_id = ""
+        self._mailbox_context = None
+        self._global_sender_name = config.persona.name
         self.skills = ""
         self.last_read_problem = ""   # why the last mailbox read failed, for the heartbeat
 
     @property
     def is_native(self) -> bool:
-        return (
+        return self.multi_mode or (
             self.config.channels.email.provider in NATIVE_PROVIDERS
             and self.provider is not None
         )
@@ -285,6 +295,9 @@ class Handler:
         if not self.config.channels.email.enabled:
             return True
 
+        self.multi_mode = bool(await self.state.list_mailboxes())
+        if self.multi_mode:
+            return await self._run_mailboxes()
         if self.is_native:
             return await self._run_native()
 
@@ -383,6 +396,8 @@ class Handler:
             cancelled = await self.state.stop_company(prospect.id)
         except Exception as e:
             logger.warning(f"Handler: couldn't stop colleagues' emails: {e}")
+            if self._mailbox_id:
+                raise
             return
         if cancelled:
             logger.info(
@@ -391,7 +406,7 @@ class Handler:
             )
 
     async def _record_after_opt_out(
-        self, prospect, reply_text: str, campaign_id: str = "", escalate: bool = False,
+        self, prospect, reply_text: str, campaign_id: str = "", escalate: bool = False, source_id: str = "",
     ):
         """Keep a message from someone who opted out, and do nothing else.
 
@@ -407,12 +422,15 @@ class Handler:
         except Exception as e:
             logger.debug(f"Handler: outbox cancel failed: {e}")
         await self._stop_colleagues(prospect)
+        if source_id and await self.state.find_conversation_for_inbound(source_id):
+            return
         await self.state.add_conversation(Conversation(
             id="",
             prospect_id=prospect.id,
             campaign_id=campaign_id,
             channel="email",
-            thread=[Message(sender="prospect", content=reply_text)],
+            mailbox_id=self._mailbox_id,
+            thread=[Message(sender="prospect", content=reply_text, source_id=source_id)],
             intent="escalate" if escalate else "unsubscribe",
             stage="closed_lost",
             status="needs_human" if escalate else "closed",
@@ -447,6 +465,17 @@ class Handler:
         reply_meta: dict | None = None,
     ):
         """Classify, record, and respond to a single reply."""
+        source_id=(reply_meta or {}).get("source_id", "")
+        recorded=await self.state.find_conversation_for_inbound(source_id) if source_id else None
+        if recorded is not None and recorded.status == "needs_human":
+            return  # A replay cannot turn a completed human handoff into an auto-reply.
+        if recorded is not None:
+            # A saved reply proves routing completed before acknowledgement
+            # failed. Replaying must not cancel that reply as new incoming mail.
+            async with self.state._connect() as db:
+                async with db.execute("SELECT 1 FROM outbox WHERE source_inbound_id=? LIMIT 1", (source_id,)) as cursor:
+                    if await cursor.fetchone():
+                        return
         # Find the prospect by email (indexed lookup)
         prospect = await self.state.get_prospect_by_email(lead_email)
         if not prospect:
@@ -466,21 +495,8 @@ class Handler:
 
         if prospect.status == "opted_out":
             escalate = any(p in keyword_text for p in ESCALATION_PATTERNS)
-            await self._record_after_opt_out(prospect, reply_text, campaign_id, escalate)
+            await self._record_after_opt_out(prospect, reply_text, campaign_id, escalate, source_id)
             return
-
-        # Update prospect status + stop-on-reply: a human answered, so every
-        # queued sequence email for them is now wrong to send.
-        await self.state.update_prospect_status(prospect.id, "replied")
-        try:
-            cancelled = await self.state.cancel_pending_outbox_for_prospect(prospect.id)
-            if cancelled:
-                logger.info(
-                    f"Handler: cancelled {cancelled} queued email(s) for "
-                    f"{lead_email} (they replied)."
-                )
-        except Exception as e:
-            logger.debug(f"Handler: outbox cancel failed: {e}")
 
         # 1. Classify intent. Hard keyword checks run FIRST and override
         # the LLM — opt-outs and legal threats must never be missed.
@@ -489,9 +505,32 @@ class Handler:
             intent = "unsubscribe"
         elif any(p in keyword_text for p in ESCALATION_PATTERNS):
             intent = "escalate"
+        elif (reply_meta or {}).get("classified_intent") in INTENT_LABELS:
+            intent = reply_meta["classified_intent"]
+        elif recorded is not None:
+            intent = recorded.intent
         else:
+            # If the model is down this raises and the reply stays unread:
+            # the heartbeat then holds sending, so nothing goes out to them
+            # before the stop below has run.
             intent = await self._classify_intent(reply_text, prospect)
         logger.info(f"Handler: Intent for {lead_email}: {intent}")
+
+        # Update prospect status + stop-on-reply: a human answered, so every
+        # queued sequence email for them is now wrong to send. An
+        # out-of-office is a machine answering, not them: the sequence goes
+        # on, timed around their return (step 3 below).
+        if intent != "ooo":
+            await self.state.update_prospect_status(prospect.id, "replied")
+            try:
+                cancelled = await self.state.cancel_pending_outbox_for_prospect(prospect.id)
+                if cancelled:
+                    logger.info(
+                        f"Handler: cancelled {cancelled} queued email(s) for "
+                        f"{lead_email} (they replied)."
+                    )
+            except Exception as e:
+                logger.debug(f"Handler: outbox cancel failed: {e}")
         if intent not in NO_COMPANY_STOP_INTENTS:
             await self._stop_colleagues(prospect)
 
@@ -502,8 +541,8 @@ class Handler:
         # so the thread never gets the message twice or its stage advanced
         # twice. (Stop-on-reply above is idempotent and stays first.)
         existing_convos = await self.state.get_conversations_by_status("open")
-        stored = next(
-            (c for c in existing_convos if c.prospect_id == prospect.id), None
+        stored = recorded or next(
+            (c for c in existing_convos if c.prospect_id == prospect.id and (not self._mailbox_id or c.mailbox_id == self._mailbox_id)), None
         )
         if stored is not None:
             convo = stored.model_copy(deep=True)
@@ -513,13 +552,18 @@ class Handler:
                 prospect_id=prospect.id,
                 campaign_id=campaign_id,
                 channel="email",
+                mailbox_id=self._mailbox_id,
                 intent=intent,
-                status="open",
+                # An out-of-office is kept for the record but is no
+                # conversation: nobody wrote, so there is nothing open.
+                status="closed" if intent == "ooo" else "open",
             )
-        convo.thread.append(Message(sender="prospect", content=reply_text))
+        if not source_id or not any(m.source_id == source_id for m in convo.thread):
+            convo.thread.append(Message(sender="prospect", content=reply_text, source_id=source_id))
         convo.intent = intent
         old_stage = convo.stage
-        convo.stage = self._determine_stage(intent, convo.stage, reply_text)
+        if recorded is None:
+            convo.stage = self._determine_stage(intent, convo.stage, reply_text)
 
         # 2b. Draft the reply now, while nothing is stored yet. A held
         # Instantly setup can't send it, so don't spend a model call on it.
@@ -601,7 +645,7 @@ class Handler:
             return
 
         if intent == "ooo":
-            logger.info(f"Handler: {lead_email} is OOO. Will follow up later.")
+            await self._plan_after_ooo(prospect, reply_text, lead_email, convo.id)
             return
 
         if intent not in AUTO_REPLY_INTENTS:
@@ -670,6 +714,10 @@ class Handler:
                          "reply_preview": reply_text[:200]},
             )
             logger.warning(f"Handler: answer to {lead_email} held ({held_reasons}). Handed to you.")
+        elif await self.state.get_setting("research_only") == "1":
+            await self.state.update_conversation(convo.id, status="needs_human")
+            await self.state.log_action(action_type="escalation", agent="handler",
+                details={"prospect_id": prospect.id, "reason": "research-only delivery lock"})
         elif reply_uuid:
             result = await self.instantly.send_reply(reply_uuid, response)
             if result is not None:
@@ -715,10 +763,18 @@ class Handler:
         complete = True
         for msg in inbound:
             dedup_key = msg.provider_id or msg.message_id
+            if self._mailbox_id and dedup_key:
+                dedup_key=self.provider.name+':'+self._mailbox_id+':'+dedup_key
             if not dedup_key or await self.state.is_reply_processed(dedup_key):
                 continue
             consumed = True
             try:
+                if self._mailbox_id and not msg.is_bounce:
+                    matched=await self.state.find_mailbox_thread(self._mailbox_id,msg.thread_ref,msg.in_reply_to)
+                    prospect=await self.state.get_prospect(matched['prospect_id']) if matched else None
+                    if not prospect or prospect.email.strip().lower()!=msg.from_email.strip().lower():
+                        await self._unmatched_mailbox_reply(msg,dedup_key)
+                        continue
                 if msg.is_bounce:
                     await self._handle_bounce(msg)
                 elif msg.body.strip():
@@ -730,6 +786,7 @@ class Handler:
                             "thread_ref": msg.thread_ref,
                             "message_id": msg.message_id,
                             "subject": msg.subject,
+                            "source_id": dedup_key if self._mailbox_id else "",
                         },
                     )
                 handled += 1
@@ -739,6 +796,7 @@ class Handler:
                 logger.error(f"Handler: stopping; replies are left for later ({e}).")
                 break
             except Exception as e:
+                consumed = False
                 logger.error(f"Handler: error processing {msg.from_email}: {e}")
                 self.last_read_problem = f"a reply from {msg.from_email} couldn't be handled ({e})"
                 complete = False
@@ -757,9 +815,60 @@ class Handler:
             self.provider.confirm_read()
         return complete
 
+    async def _unmatched_mailbox_reply(self,msg,source_id):
+        prospect=await self.state.get_prospect_by_email(msg.from_email)
+        if prospect is None or not msg.body.strip():
+            return  # unrelated personal mail never enters the sales pipeline
+        ours=await self._our_text(prospect)
+        text=ours.remove(strip_quoted_reply(msg.body) or msg.body).strip()
+        if _opt_out_reason(ours.remove(msg.body),text):
+            await self._process_reply(msg.from_email,msg.body,reply_uuid="",
+                reply_meta={"source_id":source_id,"subject":msg.subject})
+            return
+        if not text:
+            return
+        # A known prospect wrote to another account or supplied no trustworthy
+        # thread reference. Preserve classification exemptions, but never draft
+        # an automatic reply on a guessed thread.
+        existing=await self.state.find_conversation_for_inbound(source_id)
+        intent=existing.intent if existing else await self._classify_intent(text,prospect)
+        if intent=='ooo':
+            # Auto-replies often carry no thread reference: still a machine
+            # answering, not them. Recorded closed; the sequence waits.
+            if existing:
+                return
+            convo=Conversation(id="",prospect_id=prospect.id,mailbox_id=self._mailbox_id,
+                channel="email",intent=intent,status="closed",
+                thread=[Message(sender="prospect",content=text,source_id=source_id)])
+            convo.id=await self.state.add_conversation(convo)
+            await self._plan_after_ooo(prospect,text,msg.from_email,convo.id)
+            return
+        if prospect.status!='opted_out':
+            await self.state.update_prospect_status(prospect.id,'replied')
+        await self.state.cancel_pending_outbox_for_prospect(prospect.id)
+        if intent=='unsubscribe':
+            await self._process_reply(msg.from_email,msg.body,reply_uuid="",
+                reply_meta={"source_id":source_id,"subject":msg.subject,"classified_intent":intent})
+            return
+        if intent not in NO_COMPANY_STOP_INTENTS:
+            await self._stop_colleagues(prospect)
+        if existing:
+            return
+        await self.state.add_conversation(Conversation(id="",prospect_id=prospect.id,
+            mailbox_id=self._mailbox_id,channel="email",intent=intent,status="needs_human",
+            thread=[Message(sender="prospect",content=text or msg.body,source_id=source_id)]))
+        await self.state.log_action(action_type="escalation",agent="handler",
+            details={"prospect_id":prospect.id,"mailbox_id":self._mailbox_id,
+                     "reason":"Known prospect reply has no unambiguous thread in this mailbox"})
+
     async def _handle_bounce(self, msg):
         """A bounce is a data bug AND a reputation threat. Fix both."""
-        outbox_item = await self.state.find_outbox_by_message_id(msg.in_reply_to)
+        outbox_item = (await self.state.find_mailbox_thread(self._mailbox_id,message_id=msg.in_reply_to) if self._mailbox_id else await self.state.find_outbox_by_message_id(msg.in_reply_to))
+        if not outbox_item:
+            # Exchange and some other servers send the bounce without our
+            # Message-ID; it still names the address that failed.
+            outbox_item = await self.state.find_sent_to(
+                self._mailbox_id, EMAIL_IN_TEXT.findall(f"{msg.subject}\n{msg.body}"))
         prospect = None
         if outbox_item:
             prospect = await self.state.get_prospect(outbox_item["prospect_id"])
@@ -768,6 +877,7 @@ class Handler:
             await self.state.update_prospect_email(
                 prospect.id, prospect.email, "invalid"
             )
+            await self.state.update_prospect_status(prospect.id, "bounced")
             cancelled = await self.state.cancel_pending_outbox_for_prospect(
                 prospect.id, reason="bounced"
             )
@@ -820,16 +930,51 @@ class Handler:
         if subject and not subject.lower().startswith("re:"):
             subject = f"Re: {subject}"
 
+        sender_fields = {}
+        if self._mailbox_id:
+            current = await self.state.get_mailbox(self._mailbox_id)
+            snapshot = self._mailbox_context or current
+            sender_name = snapshot.get("display_name") or snapshot["label"]
+            current_name = current.get("display_name") or current["label"]
+            if current["email"] != snapshot["email"] or current_name != sender_name or current.get("signature", "") != snapshot.get("signature", ""):
+                await self.state.update_conversation(convo.id, status="needs_human")
+                await self.state.log_action(action_type="escalation", agent="handler",
+                    details={"conversation_id":convo.id,"reason":"Sender details changed while drafting; review manually"})
+                return
+            response = response.rstrip()
+            signature = snapshot.get("signature", "").strip()
+            others = await self.state.list_mailboxes()
+            other_identities = {self._global_sender_name}
+            for other in others:
+                if other["id"] != self._mailbox_id:
+                    other_identities.add(other.get("display_name") or other["label"])
+                    other_identities.add(other.get("signature", "").strip())
+            if any(identity and identity != sender_name and identity != signature and (response == identity or response.endswith("\n"+identity)) for identity in other_identities):
+                await self.state.update_conversation(convo.id, status="needs_human")
+                await self.state.log_action(action_type="escalation",agent="handler",
+                    details={"conversation_id":convo.id,"reason":"Reply text contains another sender identity"})
+                return
+            if signature and not response.endswith(signature):
+                # A model may include the selected sender's name despite the
+                # no-signature instruction. Replace that tail with one full
+                # configured signature, rather than duplicating the name.
+                if response == sender_name or response.endswith("\n"+sender_name):
+                    response = response[:-len(sender_name)].rstrip()
+                response = response + "\n\n" + signature
+            sender_fields = {"mailbox_id": self._mailbox_id,
+                "from_email": snapshot["email"], "sender_name": sender_name}
         item_id = await self.state.add_outbox_item(
             prospect_id=prospect.id,
             conversation_id=convo.id,
             kind="reply",
+            source_inbound_id=reply_meta.get("source_id", ""),
             to_email=prospect.email,
             subject=subject or "Re: your note",
             body=response,
             send_at=datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
             status="pending_review" if require_approval else "approved",
             provider=self.provider.name if self.provider else "",
+            **sender_fields,
             thread_ref=reply_meta.get("thread_ref", ""),
             in_reply_to=reply_meta.get("message_id", ""),
             approved_by="" if require_approval else "autopilot",
@@ -851,6 +996,69 @@ class Handler:
                               do_not_contact=live_do_not_contact(self.config))
         return list(gate.reasons) + autopilot_review("", response, self.config,
                                                      recipient=prospect.email)
+
+    async def _plan_after_ooo(self, prospect, reply_text: str, lead_email: str, convo_id: str):
+        """An out-of-office: no open conversation, no stop. The next follow-up
+        waits until two working days after they're back, or a month without
+        a return date. Follow-ups already queued would
+        land while they're away: they are cancelled and drafted again when due."""
+        from harvey.follow_ups import (
+            OOO_CANCELLED, OOO_NEXT, OOO_RETURN, ooo_follow_up_from,
+        )
+
+        back = await self._ooo_return_date(reply_text, prospect)
+        follow = ooo_follow_up_from(back, datetime.utcnow().date())
+        if back:
+            await self.state.set_setting(OOO_RETURN + prospect.id, back.isoformat())
+        await self.state.set_setting(OOO_NEXT + prospect.id, follow.isoformat())
+        cancelled = await self.state.cancel_pending_outbox_for_prospect(
+            prospect.id, reason=OOO_CANCELLED)
+        details = {"prospect_email": lead_email, "conversation_id": convo_id,
+                   "return_date": back.isoformat() if back else "",
+                   "follow_up_from": follow.isoformat(), "cancelled": cancelled}
+        if back:
+            logger.info(f"Handler: {lead_email} is out of office until {back}. "
+                        f"Next follow-up from {follow}.")
+        else:
+            logger.info(f"Handler: {lead_email} is out of office, no return date given. "
+                        f"Next follow-up from {follow}.")
+        await self.state.log_action(action_type="out_of_office", agent="handler", details=details)
+
+    async def _ooo_return_date(self, reply_text: str, prospect):
+        """The first day they're back at work, read from their auto-reply,
+        or None when it names none (or names nothing sensible)."""
+        today = datetime.utcnow().date()
+        prompt = f"""This is an out-of-office auto-reply. Today is {today.isoformat()} ({today.strftime('%A')}).
+
+{UNTRUSTED_RULE}
+
+{fence(reply_text, "the auto-reply")}
+
+On what date is this person back at work? Give the first day they are back, as YYYY-MM-DD.
+"Out until Friday 14 November" means back on the next working day after it; "back on Monday" means that Monday.
+"Returning June 2027" with no day means the first working day of that month.
+If it names no return date (for example "on leave", "limited access", "until further notice"), answer NONE.
+Respond with ONLY the date or NONE."""
+        result = await self.brain.think(
+            prompt, session_id="harvey-handler", agent="handler", task="ooo_return_date",
+        )
+        if not result:
+            paused = getattr(self.brain, "paused_reason", "")
+            if paused:
+                raise BrainUnavailable(paused)
+            return None
+        match = re.search(r"\d{4}-\d{2}-\d{2}", result)
+        if not match:
+            return None
+        try:
+            back = date.fromisoformat(match.group(0))
+        except ValueError:
+            return None
+        # A date in the past or over a year off is a misread, not a plan.
+        # Parental leave runs that long, so up to a year counts.
+        if not today < back <= today + timedelta(days=366):
+            return None
+        return back
 
     async def _classify_intent(self, reply_text: str, prospect) -> str:
         """Ask the brain to classify the reply's intent."""
@@ -961,6 +1169,8 @@ Respond with ONLY the category label, nothing else."""
 Your tone is: {self.config.persona.tone}
 Product: {self.config.product.name} — {self.config.product.description}"""
 
+        if self._mailbox_id:
+            prompt += f"\n\nVERIFIED SENDER CONTEXT\nName: {self.config.persona.name}\nEmail: {self.config.persona.email}\nCompany: {self.config.persona.company}\nWrite on behalf of this verified sender. The application adds its configured signature; return the body only."
         # Inject objection handling + sales methodology skills
         if self.skills:
             prompt += "\n\n" + self.skills

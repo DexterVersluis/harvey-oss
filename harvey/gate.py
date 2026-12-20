@@ -38,6 +38,28 @@ URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 DELIVERABLE_STATUSES = {"verified", "risky"}
 
 
+def deliverable_statuses(config=None) -> set[str]:
+    """The address grades cold email may go to: "risky" (catch-all) only
+    with channels.email.send_to_risky. Staging, re-verification and the
+    send gate share this, so nothing reaches review that can't be sent."""
+    email = getattr(getattr(config, "channels", None), "email", None)
+    return set(DELIVERABLE_STATUSES) if getattr(email, "send_to_risky", False) else {"verified"}
+
+
+def grade_on_domain(status, catch_all_domain: bool) -> str:
+    """An address's grade, given what Harvey knows about its domain.
+
+    A catch-all domain accepts mail for any name, so a verifier's "valid"
+    there can't tell a real mailbox from a guessed one: guessed first.last
+    addresses on such domains bounced several times more often than on
+    domains that reject unknown names. "verified" on a known catch-all
+    domain therefore counts as "risky", so channels.email.send_to_risky
+    decides it. Every other grade is unchanged.
+    """
+    status = status or "guess"
+    return "risky" if catch_all_domain and status == "verified" else status
+
+
 @dataclass
 class GateResult:
     ok: bool
@@ -176,11 +198,14 @@ def pre_send_check(
     kind: str = "sequence",
     postal_address: str = "",
     do_not_contact=(),
+    catch_all_domain: bool = False,
 ) -> GateResult:
     """Run every deterministic check. Returns ok=False with reasons on any hit.
 
     postal_address: when set, a cold (sequence) email must carry it (CAN-SPAM).
     do_not_contact: addresses and domains that must never be emailed at all.
+    catch_all_domain: the recipient's domain is known to accept any name and
+    this address hasn't taken an email yet (see grade_on_domain).
     """
     reasons: list[str] = []
     subject = (subject or "").strip()
@@ -201,10 +226,10 @@ def pre_send_check(
             reasons.append("recipient does not match the prospect record")
         allowed = DELIVERABLE_STATUSES if allow_risky else {"verified"}
         # Replies go back to someone who emailed US — deliverability proven.
-        if kind == "sequence" and (prospect.email_status or "guess") not in allowed:
-            reasons.append(
-                f"email_status '{prospect.email_status or 'guess'}' is not deliverable"
-            )
+        grade = grade_on_domain(prospect.email_status, catch_all_domain)
+        if kind == "sequence" and grade not in allowed:
+            note = " (catch-all domain)" if grade != (prospect.email_status or "guess") else ""
+            reasons.append(f"email_status '{grade}'{note} is not deliverable")
 
     # Content sanity
     if not subject:

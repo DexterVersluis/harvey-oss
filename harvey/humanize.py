@@ -45,7 +45,9 @@ def humanizer_enabled(config) -> bool:
 def load_skill(path: Path | None = None) -> str:
     """The skill's instructions without its YAML frontmatter, or ""."""
     try:
-        text = read_user_text(path or SKILL_PATH)
+        # Read at call time: .env is loaded after this module is imported.
+        env = os.getenv("HARVEY_HUMANIZER_SKILL", "").strip()
+        text = read_user_text(path or (Path(env).expanduser() if env else SKILL_PATH))
     except OSError:
         return ""
     if text.startswith("---"):

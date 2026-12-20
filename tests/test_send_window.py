@@ -984,3 +984,104 @@ async def test_existing_prospects_get_an_empty_zone_on_upgrade(tmp_path):
     assert (await sm.get_prospect("p1")).timezone == ""
     await sm.set_prospect_timezone("p1", "Europe/Oslo")
     assert (await sm.get_prospect("p1")).timezone == "Europe/Oslo"
+
+
+@pytest.mark.asyncio
+async def test_send_only_mode_reads_and_sends_outside_quiet_hours(state, monkeypatch):
+    cfg = HarveyConfig(**BASE, channels={"email": {"provider": "gmail", "send_window": {}}})
+    calls, stop = [], asyncio.Event()
+    main_mod = _patch_heartbeat(monkeypatch, cfg, state, calls, stop)
+    monkeypatch.setattr(main_mod, "in_quiet_hours", lambda c: False)
+    await asyncio.wait_for(main_mod.heartbeat(stop, send_only_mode=True), timeout=30)
+    assert calls == ["replies", "send"]  # no prospecting, writing or profiling
+
+
+@pytest.mark.asyncio
+async def test_send_only_mode_profiles_new_companies(state, monkeypatch):
+    cfg = HarveyConfig(**BASE, channels={"email": {"provider": "gmail", "send_window": {}}})
+    calls, stop = [], asyncio.Event()
+    main_mod = _patch_heartbeat(monkeypatch, cfg, state, calls, stop)
+    monkeypatch.setattr(main_mod, "in_quiet_hours", lambda c: False)
+
+    async def summary():
+        return {"unprofiled": 3}
+
+    async def profile(state, limit, config):
+        calls.append("profile")
+
+    monkeypatch.setattr(state, "get_state_summary", summary)
+    monkeypatch.setattr(main_mod, "run_profile_stage", profile)
+    await asyncio.wait_for(main_mod.heartbeat(stop, send_only_mode=True), timeout=30)
+    assert calls == ["replies", "profile", "send"]
+
+
+def _mailbox(mid, **extra):
+    return {"id": mid, "provider": "gmail", "email": f"{mid}@sender.example",
+            "provider_subject": f"{mid}@sender.example", "enabled": True, "paused": False,
+            "verified": True, "connection_status": "connected", "max_daily_sends": 20, **extra}
+
+
+@pytest.mark.asyncio
+async def test_quiet_hours_wake_for_connected_mailboxes_without_a_legacy_provider(state, monkeypatch):
+    """With connected mailboxes, the single provider from .env is not used
+    (and usually not configured); quiet hours must still send what is due in
+    the recipient's window."""
+    pid = await seed_at(state, "Tokyo, Japan", "aiko@tokyo.example")
+    await approved(state, pid, "aiko@tokyo.example")
+    provider = FakeProvider()
+    monkeypatch.setattr(provider, "is_configured", lambda: False, raising=False)
+    sender = window_sender(state, provider, monkeypatch)
+    pin_now(monkeypatch, WED_0200)  # 11:00 in Tokyo
+    assert not await sender.cold_due_in_window()  # no mailboxes, no provider
+    await state.save_mailbox(_mailbox("m1"))
+    assert await sender.cold_due_in_window()
+
+
+@pytest.mark.asyncio
+async def test_quiet_hours_dont_wake_when_every_mailbox_is_off(state, monkeypatch):
+    pid = await seed_at(state, "Tokyo, Japan", "aiko@tokyo.example")
+    await approved(state, pid, "aiko@tokyo.example")
+    provider = FakeProvider()
+    monkeypatch.setattr(provider, "is_configured", lambda: False, raising=False)
+    sender = window_sender(state, provider, monkeypatch)
+    pin_now(monkeypatch, WED_0200)
+    await state.save_mailbox(_mailbox("m1", paused=True))
+    await state.save_mailbox(_mailbox("m2", enabled=False))
+    await state.save_mailbox(_mailbox("m3", connection_status="disconnected"))
+    assert not await sender.cold_due_in_window()
+
+
+# ── A configured zone for a country with several zones ──
+
+from harvey.send_window import recipient_zone as _recipient_zone
+
+
+def _cfg_with(window):
+    return SimpleNamespace(channels=SimpleNamespace(email=SimpleNamespace(send_window=window)),
+                           compliance=SimpleNamespace(precleared=SimpleNamespace(prospect_country="")))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location, zones, expected", [
+    ("US", {}, ""),                                            # unchanged without the setting
+    ("US", {"US": "America/Chicago"}, "America/Chicago"),
+    ("United States", {"usa": "America/New_York"}, "America/New_York"),
+    ("Austin, TX", {"US": "America/New_York"}, "America/Chicago"),  # a state still wins
+    ("GB", {"US": "America/Chicago"}, "Europe/London"),
+    ("", {"US": "America/Chicago"}, ""),                       # nothing known: operator zone
+])
+async def test_country_zones_place_a_bare_country(state, location, zones, expected):
+    pid = await seed_at(state, location, "jane@us-fintech.example")
+    prospect = await state.get_prospect(pid)
+    window = SendWindowConfig(country_zones=zones)
+    assert await _recipient_zone(state, prospect, _cfg_with(window)) == expected
+    if location == "US" and zones:
+        # Not stored: a state or coordinates found later still win.
+        assert not (await state.get_prospect(pid)).timezone
+
+
+def test_country_zones_rejects_a_zone_outside_the_country():
+    with pytest.raises(ValueError):
+        SendWindowConfig(country_zones={"US": "Europe/London"})
+    with pytest.raises(ValueError):
+        SendWindowConfig(country_zones={"XX": "America/Chicago"})

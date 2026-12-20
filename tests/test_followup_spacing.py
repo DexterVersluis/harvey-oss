@@ -138,3 +138,33 @@ async def test_a_page_of_waiting_follow_ups_never_holds_up_a_reply_or_new_email(
     for _ in range(2):  # the first cycle may reschedule; nothing waits twice
         await make_sender(state, provider)._drain_due()
     assert {m["to"] for m in provider.sent} == {"bob@beta.com", "ann@gamma.com"}
+
+
+@pytest.mark.asyncio
+async def test_a_drafted_follow_up_goes_even_when_its_first_email_went_out_late(state):
+    # Follow-ups drafted by harvey.follow_ups have no campaign. Step 1 went
+    # out a day later than planned; the follow-up, drafted when due, must go
+    # now, not be pushed out by the planned-vs-actual difference on every check.
+    pid = await seed_prospect(state, status="contacted")
+    one = await _sequence(state, pid, 1, "approved", _now() - timedelta(days=13), campaign="")
+    await _sent(state, one, _now() - timedelta(days=12))
+    await _sequence(state, pid, 2, "approved", _now() - timedelta(minutes=5), campaign="")
+    provider = FakeProvider()
+    await make_sender(state, provider)._drain_due()
+    assert [m["subject"] for m in provider.sent] == ["s2"]
+
+
+@pytest.mark.asyncio
+async def test_rescheduling_a_waiting_follow_up_is_stable(state):
+    pid = await seed_prospect(state, status="contacted")
+    one = await _sequence(state, pid, 1, "approved", _now() - timedelta(days=3), campaign="")
+    await _sent(state, one, _now() - timedelta(hours=2))
+    two = await _sequence(state, pid, 2, "approved", _now() - timedelta(minutes=5), campaign="")
+    sender = make_sender(state, FakeProvider())
+    seen = []
+    for _ in range(3):
+        item = await state.get_outbox_item(two)
+        assert await sender._follow_up_order(item) == "wait"
+        seen.append((await state.get_outbox_item(two))["send_at"])
+    # The same moment every time: a day after step 1 actually went out.
+    assert len(set(seen)) == 1

@@ -218,7 +218,7 @@ def test_an_approved_edit_is_what_gets_sent(client):
         ("your portal", "Hello Brightline Portals team,\n\nSam")]
 
 
-def test_a_closed_role_shows_as_not_hiring_to_the_reviewer(client):
+def test_a_closed_role_no_longer_shows_to_the_reviewer(client):
     state, _ = asyncio.run(_seed(client.db_path))
 
     async def more():
@@ -232,5 +232,6 @@ def test_a_closed_role_shows_as_not_hiring_to_the_reviewer(client):
         ])
     asyncio.run(more())
     signals = client.get("/api/outbox").json()["pending"][0]["context"]["signals"]
+    # The old role is gone, and a bare "no" isn't shown as a signal either.
     hiring = [v for k, v in signals.items() if "hiring" in k.lower() or k == "HIRING_ROLE"]
-    assert hiring == ["no"]
+    assert hiring == []

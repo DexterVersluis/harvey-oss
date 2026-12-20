@@ -14,6 +14,16 @@ from harvey.config import refresh_sending_mode
 logger = logging.getLogger("harvey.sending_mode")
 
 
+def initial_outbox_status(config) -> dict:
+    """How a newly drafted cold email enters the Outbox: waiting for review
+    in approval mode, approved by 'autopilot' on autopilot (so turning
+    autopilot off brings it back to review). The send gate still applies."""
+    email = getattr(getattr(config, "channels", None), "email", None)
+    if getattr(email, "require_approval", True):
+        return {"status": "pending_review", "approved_by": ""}
+    return {"status": "approved", "approved_by": "autopilot"}
+
+
 async def sync_sending_mode(config, state) -> bool:
     """Bring ``config`` in line with its file. True when the mode changed."""
     if not refresh_sending_mode(config):

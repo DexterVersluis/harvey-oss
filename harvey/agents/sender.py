@@ -79,7 +79,21 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-class Sender:
+from harvey.mail_flow import MailboxSender, INBOX_HOLD, utc_day
+from harvey.mailboxes import MailboxService
+from harvey.inbox_matching import InboxMatcher
+
+
+class Sender(MailboxSender):
+    async def _sending_hold(self):
+        from harvey import dry_run
+
+        if dry_run.active():
+            return dry_run.REASON
+        if await self.state.get_setting("research_only") == "1":
+            return "Research-only: awaiting your review; delivery is locked"
+        return await self.state.get_setting(KILL_SWITCH_KEY)
+
     def __init__(
         self,
         brain: Brain,
@@ -92,6 +106,9 @@ class Sender:
         self.config = config
         self.instantly = InstantlyClient(env.instantly_api_key)
         self.provider = get_mail_provider(config, env)
+        self.mailboxes = MailboxService(state,config,env)
+        self.inbox_matcher = InboxMatcher()
+        self.multi_mode = False
         # Optional per-recipient compliance check; None unless enabled.
         self.precleared = PreclearedClient.from_config(config, env)
         # Domains whose check failed since Precleared last answered. Kept
@@ -109,7 +126,7 @@ class Sender:
 
     @property
     def is_native(self) -> bool:
-        return (
+        return self.multi_mode or (
             self.config.channels.email.provider in NATIVE_PROVIDERS
             and self.provider is not None
         )
@@ -204,7 +221,19 @@ class Sender:
         window = send_window_of(self.config)
         if window is None or not self.is_native:
             return False
-        if not self.provider.is_configured() or await self.state.get_setting(KILL_SWITCH_KEY):
+        # Connected mailboxes send on their own; the single provider from
+        # .env is then unused, as in _drain_due. Without any mailbox that can
+        # send, waking would only read replies.
+        mailboxes = await self.state.list_mailboxes()
+        self.multi_mode = bool(mailboxes)
+        if self.multi_mode:
+            if not any(m.get("enabled", True) and not m.get("paused")
+                       and m.get("connection_status") != "disconnected"
+                       for m in mailboxes):
+                return False
+        elif not self.provider.is_configured():
+            return False
+        if await self._sending_hold():
             return False
         email = self.config.channels.email
         if email.max_daily_sends - await self.state.count_outbox_sent_today() <= 0:
@@ -263,6 +292,9 @@ class Sender:
             logger.info("Sender: Email channel disabled. Skipping.")
             return
 
+        if await self._sending_hold():
+            return
+        self.multi_mode = bool(await self.state.list_mailboxes())
         if self.is_native:
             await self._run_native()
             return
@@ -323,6 +355,8 @@ class Sender:
 
     async def _deploy_campaign(self, campaign):
         """Deploy a single campaign to Instantly. Idempotent: safe to retry."""
+        if await self._sending_hold():
+            return
         # Instantly owns campaign scheduling and has no per-message outbox
         # approval here. Fail closed rather than silently bypass the setting,
         # including retries of an already-created remote campaign.
@@ -454,6 +488,8 @@ class Sender:
                 logger.info(
                     f"Sender: Leads for '{campaign.name}' already staged. Retrying activation."
                 )
+                if await self._sending_hold():
+                    return
                 if await self.instantly.activate_campaign(campaign_id) is not None:
                     await self.state.update_campaign(campaign.id, status="active")
                     logger.info(f"Sender: Campaign '{campaign.name}' activated on retry.")
@@ -503,6 +539,8 @@ class Sender:
             await self.state.update_prospect_status(prospect.id, "contacted")
 
         # 4. Activate campaign
+        if await self._sending_hold():
+            return
         result = await self.instantly.activate_campaign(campaign_id)
         if result is None:
             logger.error(
@@ -557,7 +595,7 @@ class Sender:
                 f"Sender: {stale} email(s) were interrupted mid-send and won't be "
                 "retried. Check your Sent folder; they're under Didn't send."
             )
-        paused = await self.state.get_setting(KILL_SWITCH_KEY)
+        paused = await self._sending_hold()
         if paused:
             logger.warning(
                 f"Sender: SENDING PAUSED ({paused}). Resume from the dashboard "
@@ -611,6 +649,8 @@ class Sender:
             else SENDABLE_EMAIL_STATUSES
         )
 
+        self.multi_mode = bool(await self.state.list_mailboxes())
+        deferred = False
         staged = 0
         skipped = 0
         answered = 0
@@ -622,6 +662,10 @@ class Sender:
             prospect = await self.state.get_prospect(prospect_id)
             if not prospect or not prospect.email:
                 continue
+            if getattr(getattr(self.config, "icp", None), "require_hr_change", False):
+                from harvey.hr_research import eligible_company
+                if not await eligible_company(self.state, prospect.company_id, self.config):
+                    continue
             email = prospect.email.strip().lower()
             if not EMAIL_RE.match(email) or email in seen_emails:
                 continue
@@ -633,6 +677,12 @@ class Sender:
             if await self.state.colleague_who_replied(prospect.id):
                 answered += 1     # their company already answered
                 continue
+            mailbox,match=None,None
+            if self.multi_mode:
+                mailbox,match=await self._assign_mailbox(prospect,campaign)
+                if mailbox is None:
+                    deferred=True
+                    continue
             seen_emails.add(email)
 
             # With a send window, each email is planned for the recipient's
@@ -650,19 +700,27 @@ class Sender:
                     step=step.step,
                     to_email=email,
                     subject=self._render(step.subject, prospect),
-                    body=self._render(step.body, prospect),
+                    body=self._sender_body(self._render(step.body, prospect),mailbox) if mailbox else self._render(step.body, prospect),
                     send_at=send_at.isoformat(),
                     status=initial_status,
-                    provider=self.provider.name,
+                    provider=mailbox['provider'] if mailbox else self.provider.name,
+                    mailbox_id=mailbox['id'] if mailbox else '',
+                    from_email=mailbox['email'] if mailbox else '',
+                    sender_name=(mailbox.get('display_name') or mailbox['label']) if mailbox else '',
+                    match_status=match['status'] if match else '',
+                    match_provider=match['provider'] if match else '',
+                    match_reason=match['reason'] if match else '',
                     approved_by="" if require_approval else "autopilot",
                 )
                 if item_id:
                     staged += 1
+            if mailbox:
+                await self.state.bind_sequence_mailbox(campaign.id,prospect.id,mailbox,match,render_body=lambda body: self._sender_body(body,mailbox))
             # Conditional: never overwrite a status set while staging
             # (marked sent by hand, a reply).
             await self.state.queue_prospect_if_unsent(prospect.id)
 
-        await self.state.update_campaign(campaign.id, status="active")
+        await self.state.update_campaign(campaign.id, status="draft" if deferred else "active")
         if skipped:
             logger.info(
                 f"Sender: held back {skipped} prospect(s) with unverified "
@@ -729,11 +787,12 @@ class Sender:
         if sent_at is None:
             return None
         delay = await self.state.get_step_delay_days(item.get("campaign_id"), item["step"])
-        if delay is None:  # campaign unknown: fall back to the planned spacing
-            planned, prev_planned = _at(item["send_at"]), _at(prev["send_at"])
-            gap = (planned - prev_planned) if planned and prev_planned else MIN_FOLLOW_UP_GAP
-        else:
-            gap = timedelta(days=delay)
+        # No campaign (follow-ups drafted by harvey.follow_ups, which applies
+        # its own working-day spacing when it drafts them): the minimum gap
+        # from when the email before it went out. Not the gap between the two
+        # planned send times: rescheduling rewrites this email's send_at, so
+        # that gap grew on every check and the follow-up never came due.
+        gap = MIN_FOLLOW_UP_GAP if delay is None else timedelta(days=delay)
         ready_at = sent_at + max(MIN_FOLLOW_UP_GAP, gap)
         window = send_window_of(self.config)
         if window is not None and prospect is not None:
@@ -774,11 +833,17 @@ class Sender:
             colleague = await self.state.colleague_who_replied(prospect.id)
             if colleague:
                 return "cancelled", f"{COLLEAGUE_REPLIED} ({colleague})"
+        # A "verified" address on a catch-all domain is only a guess the
+        # domain accepted (gate.grade_on_domain), unless it already took an email.
+        catch_all = (item["kind"] == "sequence"
+                     and await self.state.is_catch_all_domain(item["to_email"])
+                     and not await self.state.has_sent_to(item["to_email"]))
         gate = pre_send_check(
             item["to_email"], item["subject"], self._outgoing_body(item),
             prospect=prospect, allow_risky=allow_risky, kind=item["kind"],
             postal_address=compliance_of(self.config).postal_address,
             do_not_contact=live_do_not_contact(self.config),
+            catch_all_domain=catch_all,
         )
         if not gate:
             logger.warning(
@@ -802,11 +867,19 @@ class Sender:
 
     async def _drain_due(self):
         """Send due, approved outbox items through the provider."""
+        if await self._sending_hold():
+            return  # includes direct drains and pre-approved legacy/native rows
         if self.precleared is None:
             # Check switched off: cold email no longer waits on it, so a
             # hold recorded while it was on must not stay on Today.
             await clear_hold(self.state)
-        if not self.provider.is_configured():
+        pool_accounts=await self.state.list_mailboxes()
+        self.multi_mode=bool(pool_accounts)
+        if self.multi_mode and any(m['verified'] and m['connection_status']!='disconnected' and (not m['last_read_at'] or m['last_read_error']) for m in pool_accounts):
+            return
+        if self.multi_mode and (await self.state.get_setting(INBOX_HOLD) or await self._sending_hold() or await self.state.current_sends_held()):
+            return
+        if not self.multi_mode and not self.provider.is_configured():
             logger.warning(
                 f"Sender: mail provider '{self.provider.name}' is not configured "
                 "yet — outbox is holding. See CLAUDE.md → provider setup."
@@ -1005,24 +1078,55 @@ class Sender:
             # Send the email as it is now, not as the queue read it: it may
             # have been edited and approved again since.
             item = await self.state.get_outbox_item(item["id"]) or item
+            mailbox,send_provider=None,self.provider
+            if self.multi_mode:
+                mailbox,send_provider,reason=await self._mailbox_for_send(item)
+                if reason:
+                    await self.state.update_outbox_item(item['id'],status='pending_review' if not item.get('mailbox_id') else 'approved',error=reason)
+                    continue
+                if await self.state.get_setting(INBOX_HOLD) or await self._sending_hold() or await self.state.current_sends_held():
+                    await self.state.update_outbox_item(item['id'],status='approved',error='sending held until inboxes are readable')
+                    continue
+                from harvey.config import WarmupConfig
+                account_limit=mailbox['max_daily_sends']
+                if item['kind']=='sequence':
+                    account_limit=WarmupConfig(**mailbox.get('warmup',{})).daily_cap(account_limit)
+                if not await self.state.reserve_mailbox_send(item['id'],mailbox['id'],day=utc_day(),account_limit=account_limit,global_limit=max_daily):
+                    await self.state.update_outbox_item(item['id'],status='approved',error='account or global daily limit reached')
+                    continue
             # Whatever landed between the checks above and the claim (a reply
             # sets the status before it cancels) is caught here, with fresh
             # data. From now on nothing else can cancel this email.
             prospect = await self.state.get_prospect(item["prospect_id"])
             blocked = await self._blocked(item, prospect, allow_risky)
             if blocked:
+                if mailbox:
+                    await self.state.finish_mailbox_send(item["id"],"not_sent")
                 await self.state.update_outbox_item(
                     item["id"], status=blocked[0], error=blocked[1])
                 continue
 
+            if mailbox:
+                current,_,reason=await self._mailbox_for_send(item)
+                if reason or await self.state.get_setting(INBOX_HOLD) or await self._sending_hold():
+                    await self.state.finish_mailbox_send(item['id'],'not_sent')
+                    await self.state.update_outbox_item(item['id'],status='approved',error=reason or 'sending paused')
+                    continue
+            if await self._sending_hold():
+                if mailbox:
+                    await self.state.finish_mailbox_send(item['id'], 'not_sent')
+                await self.state.update_outbox_item(item['id'], status='approved', error='research or delivery hold active')
+                continue
             body = self._outgoing_body(item)
             try:
-                result = await self.provider.send_email(
+                result = await send_provider.send_email(
                     item["to_email"], item["subject"], body,
                     thread_ref=item.get("thread_ref", ""),
                     in_reply_to=item.get("in_reply_to", ""),
                 )
             except Exception as e:
+                if mailbox:
+                    await self.state.finish_mailbox_send(item["id"],"uncertain")
                 # It may have gone out before the error: never retry it.
                 await self.state.update_outbox_item(
                     item["id"], status="failed",
@@ -1031,11 +1135,15 @@ class Sender:
                 logger.warning(f"Sender: send to {item['to_email']} raised: {e}")
                 continue
             if not result.ok:
+                if mailbox:
+                    await self.state.finish_mailbox_send(item["id"],"uncertain" if result.error.startswith(MAYBE_SENT_PREFIX) else "not_sent")
                 await self.state.update_outbox_item(
                     item["id"], status="failed", error=result.error[:300]
                 )
                 continue
 
+            if mailbox:
+                await self.state.finish_mailbox_send(item["id"],"sent")
             sent += 1
             if item["kind"] == "sequence":
                 sent_cold += 1
@@ -1065,7 +1173,7 @@ class Sender:
                     logger.debug(f"Sender: convo append failed: {e}")
             details = {
                 "to": item["to_email"], "step": item["step"],
-                "kind": item["kind"], "provider": self.provider.name,
+                "kind": item["kind"], "provider": send_provider.name, "mailbox_id": item.get("mailbox_id", ""),
             }
             if receipt_id:
                 details["precleared_receipt"] = receipt_id
@@ -1076,7 +1184,7 @@ class Sender:
             )
             logger.info(
                 f"Sender: sent step {item['step']} to {item['to_email']} "
-                f"via {self.provider.name}."
+                f"via {send_provider.name}."
             )
             # Human-ish pacing BETWEEN sends (not after the last, and never
             # in tests where pacing is disabled).

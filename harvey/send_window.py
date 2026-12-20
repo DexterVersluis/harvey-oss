@@ -628,5 +628,14 @@ async def recipient_zone(state, prospect, config, country: str = "") -> str:
     # code that is a state and a country ("Berlin, DE") read by convention.
     fallback = _prospect_country(config)
     if fallback and not country_code(country):
-        return _resolve(location, fallback, point)[0] or zone
+        zone = _resolve(location, fallback, point)[0] or zone
+    if not zone:
+        # A country with several zones and nothing more precise (a bare
+        # "US"): the zone configured for it, not stored, so a state or
+        # coordinates found later still win.
+        from harvey.config import send_window_of
+        window = send_window_of(config)
+        named = country_code(country) or country_for(location, point)[0] or fallback
+        if window is not None and named:
+            zone = window.country_zones.get(named, "")
     return zone
