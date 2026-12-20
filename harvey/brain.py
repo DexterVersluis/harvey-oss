@@ -191,7 +191,23 @@ class Brain:
             return self.unavailable
         if self.unavailable:
             await self._mark_available()
+        else:
+            await self._clear_stale_claude_pause()
         return ""
+
+    async def _clear_stale_claude_pause(self):
+        """A CLI pause recorded by an earlier process must not outlive the
+        problem: once this process's CLI check passes, clear it (once)."""
+        if self._status_synced:
+            return
+        self._status_synced = True
+        try:
+            stored = active_brain_status(
+                await self.state.get_setting(BRAIN_STATUS_KEY), self.provider)
+        except Exception:
+            stored = {}
+        if stored.get("status") == "paused" and stored.get("kind") != "usage_limit":
+            await self._mark_available()
 
     def _fingerprint(self):
         if self.provider == "codex":
@@ -280,6 +296,8 @@ class Brain:
             return ""
         if self.unavailable:
             await self._mark_available()
+        else:
+            await self._clear_stale_claude_pause()
 
         # The prompt always travels on stdin: argv is visible to other local
         # users, Windows caps it at ~32k chars, and .cmd shims re-parse it.
@@ -504,14 +522,19 @@ class Brain:
         """Split CLI JSON output into (response_text, result_payload).
 
         With ``--output-format json`` stdout is one JSON object whose
-        ``result`` field is the model's text. If parsing fails (older CLI,
-        truncated output), fall back to treating stdout as plain text so a
-        formatting change can never break Harvey's pipeline.
+        ``result`` field is the model's text; newer CLIs print a list of
+        messages instead, whose last ``result`` message is that object. If
+        parsing fails (older CLI, truncated output), fall back to treating
+        stdout as plain text so a formatting change can never break Harvey's
+        pipeline.
         """
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError:
             return raw, None
+        if isinstance(payload, list):
+            results = [m for m in payload if isinstance(m, dict) and m.get("type") == "result"]
+            payload = results[-1] if results else None
         if not isinstance(payload, dict) or payload.get("type") != "result":
             return raw, None
         return str(payload.get("result") or ""), payload

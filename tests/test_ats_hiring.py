@@ -341,7 +341,8 @@ async def test_a_dead_board_falls_back_to_reading_the_careers_page():
     careers = ("<html>" + "y" * 600 + '<a href="https://jobs.lever.co/acme">Roles</a>'
                "<h3>Sales Manager</h3></html>")
     c = _collector({"HIRING_ROLE", "OPEN_ROLES"},
-                   {"https://acme.com": HOME, "https://acme.com/careers": careers}, {})
+                   {"https://acme.com": HOME, "https://acme.com/careers": careers}, {},
+                   keywords=("sales manager",))
     obs = await c.profile_company("c1", "acme.com")
     assert [(o["signal_code"], o["value_text"]) for o in obs] == [("HIRING_ROLE", "Sales Manager")]
 
@@ -610,3 +611,42 @@ def test_the_hiring_preset_excludes_other_ats_hosts():
     [q] = build_queries(_config(hiring=("SDR",)), preset="hiring")
     for site in ("smartrecruiters.com", "jobvite.com", "icims.com", "bamboohr.com", "myworkdayjobs.com"):
         assert f"-site:{site}" in q.term
+
+
+# ── careers page: role titles, never buttons or banners ──
+
+CAREERS_WITH_BUTTONS = (
+    "<html>" + "y" * 600 +
+    "<h2>We&#x27;re actively hiring!</h2>"
+    "<a href='/apply'>APPLY NOW</a>"
+    "<a href='/sales'>Contact Sales</a>"
+    "<a href='/jobs'>View current roles / Apply now</a>"
+    "<li>Join our team</li>"
+    "<a href='/jobs'>hiring &gt;</a>"
+    "<h3>Head of People &amp; Culture</h3>"
+    "<h3>Senior Backend Engineer</h3>"
+    "</html>"
+)
+
+
+def test_careers_page_roles_skip_buttons_and_keep_matching_titles():
+    from harvey.collectors.profile import careers_page_roles
+    assert careers_page_roles(CAREERS_WITH_BUTTONS, ["head of people"]) == [
+        "Head of People & Culture"]
+
+
+def test_careers_page_roles_without_keywords_skip_buttons():
+    from harvey.collectors.profile import careers_page_roles
+    html = ("<html><a href='/sales'>Contact Sales</a><a>Apply now</a>"
+            "<h3>Service Technician</h3><h3>Talk to sales</h3></html>")
+    assert careers_page_roles(html, []) == ["Service Technician"]
+
+
+@pytest.mark.asyncio
+async def test_a_careers_page_with_only_buttons_records_no_role():
+    c = _collector({"HIRING_ROLE"},
+                   {"https://acme.com": HOME, "https://acme.com/careers": CAREERS_WITH_BUTTONS},
+                   {}, keywords=("sales manager",))
+    obs = await c.profile_company("c1", "acme.com")
+    assert [(o["signal_code"], o["value_num"], o["value_text"]) for o in obs
+            if o["signal_code"] == "HIRING_ROLE"] == [("HIRING_ROLE", 0, "")]

@@ -10,6 +10,9 @@ upgrade cleanly in place.
 """
 
 import json
+import sqlite3
+import asyncio
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -26,7 +29,7 @@ from harvey.models.conversation import Conversation, Message  # noqa: F401
 from harvey.paths import PROJECT_ROOT
 from harvey.startups import parse_funding
 
-DB_PATH = PROJECT_ROOT / "data" / "harvey.db"
+DB_PATH = PROJECT_ROOT / "data" / "harvey-mailboxes-v1.db"
 
 # How long (seconds) a connection waits on a locked database before failing.
 BUSY_TIMEOUT_SECONDS = 30.0
@@ -544,11 +547,16 @@ _CAMPAIGN_COLUMNS = frozenset({
 })
 _CONVERSATION_COLUMNS = frozenset({
     "prospect_id", "campaign_id", "channel",
-    "thread_json", "intent", "stage", "status",
+    "thread_json", "intent", "stage", "status", "mailbox_id",
 })
 
 
-class StateManager:
+from harvey.mail_state import MailboxState, MAILBOX_MIGRATION
+
+MIGRATIONS.append(MAILBOX_MIGRATION)
+
+
+class StateManager(MailboxState):
     def __init__(self, db_path: str | None = None):
         self.db_path = db_path or str(DB_PATH)
 
@@ -567,21 +575,41 @@ class StateManager:
 
     async def init_db(self):
         """Create/upgrade the schema. Safe to call on every startup."""
+        if Path(self.db_path) == DB_PATH:
+            from harvey.mail_migration import require_migrated_default
+            require_migrated_default(DB_PATH.parent)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         async with self._connect() as db:
             # WAL is persistent in the DB file: readers (dashboard) never
             # block the writer (agent) and vice versa.
-            await db.execute("PRAGMA journal_mode=WAL")
+            deadline=time.monotonic()+BUSY_TIMEOUT_SECONDS
+            while True:
+                try:
+                    await db.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as e:
+                    if "locked" not in str(e).lower() or time.monotonic()>=deadline:
+                        raise
+                    await asyncio.sleep(.05)
             await db.execute("PRAGMA synchronous=NORMAL")
 
+            # Read the version under the same write lock as all DDL. A
+            # concurrent first API request must not repeat an ALTER TABLE.
+            await db.execute("BEGIN IMMEDIATE")
             async with db.execute("PRAGMA user_version") as cursor:
                 (version,) = await cursor.fetchone()
-
+            if version > len(MIGRATIONS):
+                raise RuntimeError("Database requires a newer Harvey version")
             for target, script in enumerate(MIGRATIONS, start=1):
                 if version < target:
-                    await db.executescript(script)
+                    statement=""
+                    for char in script:
+                        statement+=char
+                        if char==";" and sqlite3.complete_statement(statement):
+                            await db.execute(statement)
+                            statement=""
                     await db.execute(f"PRAGMA user_version = {target}")
-                    await db.commit()
+            await db.commit()
 
     # ── Companies ──
 
@@ -1010,6 +1038,9 @@ class StateManager:
         thread_ref: str = "",
         in_reply_to: str = "",
         approved_by: str = "",
+        mailbox_id: str = "", from_email: str = "", sender_name: str = "",
+        match_status: str = "", match_provider: str = "", match_reason: str = "",
+        source_inbound_id: str = "",
     ) -> str | None:
         """Queue one outgoing email. Returns its id, or None when the
         (campaign, prospect, step) slot already exists — the double-send guard.
@@ -1020,14 +1051,17 @@ class StateManager:
                 """INSERT OR IGNORE INTO outbox
                    (id, campaign_id, prospect_id, conversation_id, step, kind,
                     to_email, subject, body, status, send_at, provider,
-                    thread_ref, in_reply_to)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    thread_ref, in_reply_to, source_inbound_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     item_id, campaign_id, prospect_id, conversation_id,
                     int(step), kind, _norm(to_email), subject, body,
-                    status, send_at, provider, thread_ref, in_reply_to,
+                    status, send_at, provider, thread_ref, in_reply_to, source_inbound_id,
                 ),
             )
+            if cursor.rowcount > 0 and mailbox_id:
+                await db.execute("UPDATE outbox SET mailbox_id=?,from_email=?,sender_name=?,match_status=?,match_provider=?,match_reason=? WHERE id=?",
+                    (mailbox_id,from_email,sender_name,match_status,match_provider,match_reason,item_id))
             if cursor.rowcount > 0 and approved_by:
                 await db.execute("UPDATE outbox SET approved_by = ? WHERE id = ?", (approved_by, item_id))
             await db.commit()
@@ -1042,12 +1076,16 @@ class StateManager:
         skip_unready_follow_ups: bool = False,
         kind: str | None = None,
         follow_ups_only: bool = False,
+        mailbox_id: str | None = None,
     ) -> list[dict]:
         """skip_unready_follow_ups: leave out sequence follow-ups whose
         previous step hasn't gone out yet, so they can't fill the page.
         kind: only that kind ("sequence" for cold email).
         follow_ups_only: only sequence emails after the first step."""
         where, params = [], []
+        if mailbox_id is not None:
+            where.append("mailbox_id = ?")
+            params.append(mailbox_id)
         if kind:
             where.append("kind = ?")
             params.append(kind)
@@ -1178,7 +1216,8 @@ class StateManager:
 
     _OUTBOX_COLUMNS = frozenset({
         "status", "error", "message_id", "thread_ref", "sent_at",
-        "subject", "body", "send_at", "provider",
+        "subject", "body", "send_at", "provider", "mailbox_id",
+        "from_email", "sender_name", "match_status", "match_provider", "match_reason",
     })
 
     async def update_outbox_item(self, item_id: str, **kwargs):
@@ -1302,10 +1341,12 @@ class StateManager:
         the autopilot review (gate.autopilot_review) doesn't hold it again,
         and any reason it was held is cleared."""
         async with self._connect() as db:
+            # Review must identify the actual sender once a shared pool exists.
+            sender_guard=" AND (NOT EXISTS (SELECT 1 FROM mailboxes) OR (mailbox_id!='' AND from_email!=''))"
             if item_id:
                 cursor = await db.execute(
                     "UPDATE outbox SET status = 'approved', approved_by = 'you', error = '', "
-                    "updated_at = ? WHERE id = ? AND status = 'pending_review'",
+                    "updated_at = ? WHERE id = ? AND status = 'pending_review'"+sender_guard,
                     (_utcnow().isoformat(), item_id),
                 )
             else:
@@ -1314,7 +1355,7 @@ class StateManager:
                 cursor = await db.execute(
                     "UPDATE outbox SET status = 'approved', approved_by = 'you', error = '', "
                     "updated_at = ? WHERE status = 'pending_review' "
-                    "AND COALESCE(error, '') NOT LIKE ?",
+                    "AND COALESCE(error, '') NOT LIKE ?"+sender_guard,
                     (_utcnow().isoformat(), HELD_FOR_REVIEW + "%"),
                 )
             await db.commit()
@@ -1421,6 +1462,21 @@ class StateManager:
             ) as cursor:
                 row = await cursor.fetchone()
         return row[0] if row else None
+
+    async def has_sent_to(self, email: str) -> bool:
+        """Whether Harvey already sent an email to this address."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT 1 FROM outbox WHERE status = 'sent' AND lower(to_email) = ? LIMIT 1",
+                ((email or "").strip().lower(),),
+            ) as cursor:
+                return await cursor.fetchone() is not None
+
+    async def is_catch_all_domain(self, email_or_domain: str) -> bool:
+        """Whether this domain is known to accept mail for any name."""
+        domain = (email_or_domain or "").rpartition("@")[2]
+        pattern = await self.get_email_pattern(domain) if domain else None
+        return bool(pattern) and pattern.get("is_catch_all") == 1
 
     async def count_outbox_sent(self) -> int:
         async with self._connect() as db:
@@ -2336,6 +2392,8 @@ class StateManager:
                     convo.updated_at.isoformat(),
                 ),
             )
+            if convo.mailbox_id:
+                await db.execute("UPDATE conversations SET mailbox_id=? WHERE id=?",(convo.mailbox_id,convo.id))
             await db.commit()
         return convo.id
 

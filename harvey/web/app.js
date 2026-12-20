@@ -405,6 +405,7 @@ function showTab(id, btn) {
 }
 
 function loadCurrentTab() {
+  loadResearchRuntime();
   switch (currentTab) {
     case 'today': loadLiveStatus(); loadToday(); loadTrend(); loadFunnel(); loadSetupStatus(); loadRuns(); loadTodayActivity(); break;
     case 'signals': loadSignals(); break;
@@ -416,7 +417,7 @@ function loadCurrentTab() {
     case 'conversations': loadConversations(); break;
     case 'activity': loadActivity(); break;
     case 'usage': loadUsage(); break;
-    case 'settings': loadSettings(); loadSendingModeCard(); break;
+    case 'settings': loadSettings(); loadSendingModeCard(); loadMailboxes(); break;
     case 'controls': loadHarveyStatus(); loadLogs(); break;
   }
 }
@@ -1285,7 +1286,7 @@ function saveGmail() {
   const payload = {GMAIL_CLIENT_ID: document.getElementById('gmail-id').value.trim()};
   const sec = document.getElementById('gmail-secret').value;
   if (sec) payload.GMAIL_CLIENT_SECRET = sec;
-  saveEnv(payload, 'Gmail OAuth saved. Now run "harvey gmail auth" in your terminal.').then(loadSettings);
+  saveEnv(payload, 'Gmail connection settings saved. Connect each Gmail mailbox above.').then(loadSettings);
 }
 
 function saveSmtp() {
@@ -1312,7 +1313,7 @@ function saveMicrosoft() {
   const client = document.getElementById('m365-client').value.trim();
   if (!client) { showToast('Paste the Application (client) ID first.', 'error'); return; }
   saveEnv({M365_CLIENT_ID: client, M365_TENANT_ID: document.getElementById('m365-tenant').value.trim()},
-          'Saved. Now run "harvey microsoft auth" in your terminal.').then(loadSettings);
+          'Microsoft 365 connection settings saved. Connect each mailbox above.').then(loadSettings);
 }
 
 function saveVerifiers() {
@@ -1388,7 +1389,7 @@ async function loadHarveyStatus() {
   const running = !!data.running;
 
   headerDot.className = 'status-dot ' + (running ? 'running' : 'stopped');
-  headerText.textContent = running ? 'Harvey is running' : 'Harvey is stopped';
+  headerText.textContent = running ? 'Outreach running' : 'Outreach stopped';
   document.getElementById('control-dot').className = 'dot ' + (running ? 'running' : 'stopped');
   const label = document.getElementById('control-label');
   label.className = 'label ' + (running ? 'running' : 'stopped');
@@ -1594,7 +1595,8 @@ async function loadUsage() {
 // wait in the rail.
 
 async function loadOutbox() {
-  const [data, mode] = await Promise.all([api('/api/outbox'), api('/api/sending-mode')]);
+  const [data, mode] = await Promise.all([api('/api/outbox' + (_outboxMailbox ? '?mailbox_id=' + encodeURIComponent(_outboxMailbox) : '')), api('/api/sending-mode'), loadMailboxCatalog()]);
+  document.getElementById('outbox-mailbox-filter').innerHTML = mailboxFilter('outbox-mailbox', _outboxMailbox, 'setOutboxMailbox');
   _sendingMode = mode && !mode.error ? mode : null;
   const banner = document.getElementById('outbox-banner');
   const desk = document.getElementById('outbox-desk');
@@ -1621,12 +1623,13 @@ async function loadOutbox() {
   if (_desk.i >= pending.length) _desk.i = Math.max(0, pending.length - 1);
   navCount('nav-outbox', pending.length);
 
+  const reviewable = pending.filter(p => !heldReason(p) && !mailboxNeedsAssignment(p)).length;
   actions.innerHTML =
     (pending.length && !data.paused
-      ? (pending.length > pending.filter(p => heldReason(p)).length
+      ? (reviewable > 0
         ? '<button class="btn btn-primary btn-sm" onclick="outboxApproveAll()" ' +
           'title="Emails Harvey held are left for you to approve one by one">Approve all ' +
-          (pending.length - pending.filter(p => heldReason(p)).length) + '</button>' : '') : '') +
+          reviewable + '</button>' : '') : '') +
     (data.paused
       ? '<button class="btn btn-secondary btn-sm" onclick="sendingToggle(\'resume\')">' +
         'Resume sending</button>'
@@ -1668,15 +1671,15 @@ async function loadOutbox() {
 
   list.innerHTML =
     table('Approved &amp; scheduled', data.approved, [
-      ['To', r => r.to_email], ['Step', r => r.step], ['Subject', r => r.subject],
+      ['From', r => mailboxName(r.mailbox_id, r.from_email)], ['To', r => r.to_email], ['Step', r => r.step], ['Subject', r => r.subject],
       ['Sends', r => r.status === 'sending' ? badge(r.status) : escHtml(formatDate(r.send_at)), true, true],
     ]) +
     table('Recently sent', data.sent, [
-      ['To', r => r.to_email], ['Step', r => r.step], ['Subject', r => r.subject],
+      ['From', r => mailboxName(r.mailbox_id, r.from_email)], ['To', r => r.to_email], ['Step', r => r.step], ['Subject', r => r.subject],
       ['Sent', r => formatDate(r.sent_at), true],
     ]) +
     table('Didn\'t send', data.failed, [
-      ['To', r => r.to_email], ['Status', r => badge(r.status), false, true],
+      ['From', r => mailboxName(r.mailbox_id, r.from_email)], ['To', r => r.to_email], ['Status', r => badge(r.status), false, true],
       ['Reason', r => r.error, true], ['Updated', r => formatDate(r.updated_at), true],
     ]);
 }
@@ -1868,7 +1871,7 @@ function renderDesk(items, i) {
   const actions = editing
     ? '<button class="btn btn-primary" onclick="deskSave(' + jsq(cur.id) + ')">Save</button>' +
       '<button class="btn btn-secondary" onclick="deskEdit(null)">Cancel</button>'
-    : '<button class="btn btn-primary" onclick="outboxAct(' + jsq(cur.id) + ',\'approve\')">' +
+    : '<button class="btn btn-primary" onclick="outboxAct(' + jsq(cur.id) + ',\'approve\')"' + (mailboxNeedsAssignment(cur) ? ' disabled title="A sender must be assigned before approval"' : '') + '>' +
         'Approve <kbd>A</kbd></button>' +
       '<button class="btn btn-secondary" onclick="deskEdit(' + jsq(cur.id) + ')">' +
         'Edit <kbd>E</kbd></button>' +
@@ -1878,9 +1881,11 @@ function renderDesk(items, i) {
   return '<div class="desk">' +
     '<div class="desk-list">' + rail + '</div>' +
     '<div class="desk-pane">' +
+      '<div class="mailbox-from">From <b>' + escHtml(cur.sender_name || '') + (cur.sender_name ? ' &lt;' : '') + escHtml(mailboxName(cur.mailbox_id, cur.from_email)) + (cur.sender_name ? '&gt;' : '') + '</b></div>' + mailboxMatch(cur) +
       '<div class="to-line">To <b>' + escHtml(cur.to_email) + '</b>' +
         '<span class="tag">' + (cur.kind === 'reply' ? 'Reply' : 'Email ' + escHtml(String(cur.step))) + '</span>' +
         '<span class="muted">sends ' + formatDate(cur.send_at) + '</span></div>' +
+      (mailboxNeedsAssignment(cur) ? '<div class="banner wait"><div><b>Waiting for sender assignment</b><p>Harvey must choose an eligible mailbox before you can approve this email.</p></div></div>' : '') +
       renderDeskContext(cur.context) +
       (heldReason(cur)
         ? '<div class="banner wait desk-held">' + icon('alert') + '<div><b>Harvey held this instead of sending it</b>' +
@@ -1959,7 +1964,7 @@ document.addEventListener('keydown', e => {
     return;
   }
   const tag = (e.target.tagName || '').toLowerCase();
-  if (tag === 'input' || tag === 'textarea' || e.target.isContentEditable) return;
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target.isContentEditable) return;
   const cur = _desk.items[_desk.i];
   const k = e.key.toLowerCase();
   if (k === 'j') { e.preventDefault(); deskGo(_desk.i + 1); }
@@ -1971,6 +1976,11 @@ document.addEventListener('keydown', e => {
 
 async function outboxAct(id, action) {
   if (deskBusy()) return;
+  const item = _desk.items.find(x => x.id === id);
+  if (action === 'approve' && item && mailboxNeedsAssignment(item)) {
+    showToast('Wait for Harvey to assign a sender before approving this email.', 'error');
+    return;
+  }
   const data = await api('/api/outbox/' + encodeURIComponent(id) + '/' + action, {method: 'POST'});
   if (data && data.success) showToast(action === 'approve' ? 'Approved — will send on schedule.' : 'Rejected.', 'success');
   else showToast(failMsg(data, 'Action failed.'), 'error');
@@ -2054,7 +2064,50 @@ async function showCompanyContacts(index) {
     }
     html += '</tbody></table></div>';
   }
-  el.innerHTML = html;
+  el.innerHTML = html + '<div id="company-funding-research" class="sig-group"></div><div id="hr-company-evidence" class="sig-group"></div>' +
+    '<details class="card research-details"><summary>People lookup settings</summary><div id="company-people-review"></div></details>';
+  await Promise.all([loadCompanyPeopleReview(index), loadHrEvidence('hr-company-evidence', company.id), loadFundingResearch(company.id, company.domain)]);
+}
+
+async function loadCompanyPeopleReview(index) {
+  const company = _companies[index];
+  const el = document.getElementById('company-people-review');
+  if (!company || !el) return;
+  const data = await api('/api/companies/' + encodeURIComponent(company.id) + '/people-review');
+  if (!data) { el.textContent = 'Company review could not be loaded. Reopen this company to try again.'; return; }
+  const review = data.review || {};
+  const country = /^[A-Z]{2}$/.test(review.company_country || '') ? review.company_country : '';
+  const sources = review.source_urls || (data.source_url ? [data.source_url] : []);
+  el.innerHTML = '<h3>People lookup</h3><p class="muted">Review this company’s fit and source evidence before Harvey looks for people. This uses no credits and does not approve email sending.</p>' +
+    '<p class="muted">Initial lookup allowance: ' + escHtml(data.initial_credits_used) + ' of ' + escHtml(data.initial_credit_limit) + ' credits used. Relationship exclusions reviewed ' + escHtml((data.relationship_reviewed_at || 'not yet').slice(0,10)) + '; this is a saved review, not a live CRM sync.</p>' +
+    (review.approved ? '<p class="muted">Approved for people lookup</p>' : '') +
+    '<details' + (review.approved ? '' : ' open') + '><summary>Review company evidence</summary>' +
+    '<form id="company-people-review-form"><div class="form-row">' +
+    '<div class="form-group"><label class="form-label" for="people-headcount">Employee count or range from your sources</label>' +
+    '<input class="form-input" id="people-headcount" type="text" placeholder="201–500 or 243 (estimate)" required value="' + escHtml(review.headcount_evidence || review.headcount || '') + '"></div>' +
+    '<div class="form-group"><label class="form-label" for="people-country">Company operating country (UK or GB, for example)</label>' +
+    '<input class="form-input" id="people-country" maxlength="3" placeholder="GB" required value="' + escHtml(country) + '"></div></div>' +
+    '<div class="form-group"><label class="form-label" for="people-sources">Source links, one per line (include the company website)</label>' +
+    '<textarea class="form-input" id="people-sources" rows="3" required>' + escHtml(sources.join('\n')) + '</textarea></div>' +
+    '<label><input id="people-confirm" type="checkbox" required> I reviewed industry, size, company geography and existing relationships. Person residence is separate.</label>' +
+    '<p id="people-review-result" role="status"></p><button class="btn btn-primary btn-sm" type="submit">Approve for people lookup</button></form></details>';
+  document.getElementById('company-people-review-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = event.target.querySelector('button');
+    const result = document.getElementById('people-review-result');
+    button.disabled = true;
+    result.textContent = 'Saving company review…';
+    const response = await api('/api/companies/' + encodeURIComponent(company.id) + '/people-review', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({domain:company.domain, headcount:document.getElementById('people-headcount').value.trim(),
+        company_country:document.getElementById('people-country').value.trim().toUpperCase(),
+        source_urls:document.getElementById('people-sources').value.split('\n').map(s => s.trim()).filter(Boolean),
+        confirm_review:document.getElementById('people-confirm').checked})
+    });
+    button.disabled = false;
+    if (response && response.success) await loadCompanyPeopleReview(index);
+    else result.textContent = (response && (response.message || response.detail)) || 'Review could not be saved. Check the evidence and relationship exclusions.';
+  });
 }
 
 async function submitFeedback(entityType, entityId, promptText) {
@@ -2438,7 +2491,8 @@ const CONVO_FILTERS = [
 
 async function loadConversations() {
   const el = document.getElementById('conversations-list');
-  const data = await api('/api/conversations');
+  const [data] = await Promise.all([api('/api/conversations' + (_conversationMailbox ? '?mailbox_id=' + encodeURIComponent(_conversationMailbox) : '')), loadMailboxCatalog()]);
+  document.getElementById('conversation-mailbox-filter').innerHTML = mailboxFilter('conversation-mailbox', _conversationMailbox, 'setConversationMailbox');
   if (!data) { el.innerHTML = offlineState(); return; }
   _convos = data;
   if (!data.length) {
@@ -2504,7 +2558,7 @@ function convoCard(c) {
       escHtml([c.company, c.prospect_email].filter(Boolean).join(' · ')) + ' · ' + relTime(c.updated_at) + '</div></div>' +
     // An escalation's intent badge says the same as its status: show one.
     '<div class="tags">' + (c.intent && !(c.status === 'needs_human' && c.intent === 'escalate') ? badge(c.intent) : '') +
-      stage + badge(c.status) + '</div></div>' +
+      mailboxBadge(c) + stage + badge(c.status) + '</div></div>' +
     '<div class="thread">' + (thread || '<p class="muted" style="font-size:13px">No messages in this thread yet.</p>') +
     draft + '</div>' + convoActions(c) + '</div>';
 }
@@ -2603,6 +2657,7 @@ setInterval(async () => {
 // under someone mid-decision loses their place, and settings may be mid-edit.
 setInterval(() => {
   if (document.hidden || _locked) return;
+  loadResearchRuntime();
   switch (currentTab) {
     case 'today': loadToday(); loadTrend(); loadFunnel(); loadRuns(); loadTodayActivity(); break;
     case 'companies': if (!companyDrill) loadCompanies(); break;
@@ -2614,3 +2669,134 @@ setInterval(() => {
     case 'controls': loadLogs(); break;
   }
 }, 15000);
+
+
+// Bounded research actions never invoke the sending worker.
+function hrEvidenceExcerpt(event) {
+  const clean = String(event.quote || '').split(/\[(?:Home|Insights|News|Careers|About(?: us)?)\]\(/i)[0].trim();
+  const words = clean.split(/\s+/).filter(Boolean);
+  if (words.length <= 20) return clean;
+  const subjectAt = clean.toLowerCase().indexOf(String(event.event_subject || '').toLowerCase());
+  const focus = subjectAt >= 0 ? clean.slice(subjectAt) : clean;
+  return focus.split(/\s+/).filter(Boolean).slice(0, 20).join(' ');
+}
+
+function researchDate(value) {
+  if (!value) return 'Date unconfirmed';
+  const date = new Date(String(value).slice(0, 10) + 'T12:00:00');
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleDateString('en-GB', {day:'numeric', month:'short', year:'numeric'});
+}
+
+function researchChip(label, tone) {
+  return '<span class="badge t-' + (tone || 'idle') + '">' + escHtml(label) + '</span>';
+}
+
+function researchSource(url, label) {
+  return safeHref(url) ? '<a href="' + safeHref(url) + '" target="_blank" rel="noopener noreferrer">' + escHtml(label || 'Read source') + '</a>' : '';
+}
+
+function companyConcept(concept) {
+  return '<details class="research-details research-concept"><summary>View concept · ' + escHtml(concept.subject || 'Untitled') + '</summary><p class="muted">Awaiting your review</p><p class="pre-wrap">' + escHtml(concept.body) + '</p></details>';
+}
+
+function researchAudit(value) {
+  return '<details class="research-details"><summary>Source evidence and research history</summary><pre class="research-audit">' + escHtml(JSON.stringify(value, null, 2)) + '</pre></details>';
+}
+
+async function loadHrEvidence(targetId, companyId) {
+  const el = document.getElementById(targetId);
+  // Company results belong only to their company, never to the signal catalog.
+  if (!el || !companyId) return;
+  const data = await api('/api/hr-research?company_id=' + encodeURIComponent(companyId));
+  if (!data || data.error) { el.innerHTML = '<p class="muted">HR research could not be loaded. Reopen this company to try again.</p>'; return; }
+  const leads = (data.leads || []).filter(lead => lead.company_id === companyId);
+  if (!leads.length) leads.push({events:[], pending_previews:[], no_results:true});
+  const labels = {HR_LEADERSHIP_CHANGE:'HR leadership change', HR_SYSTEM_CHANGE:'HR systems', EMPLOYEE_ONBOARDING_CHANGE:'Employee onboarding'};
+  let html = '<div class="subhead">HR changes</div><div class="card flush">';
+  const excerpts = new Set();
+  for (const lead of leads) {
+    const events = (lead.events || []).filter(event => event.strength !== 'held').sort((a,b) => Number(b.strength === 'strong') - Number(a.strength === 'strong'));
+    html += '<section class="sig-row research-row"><div class="sig-main">';
+    if (!events.length) html += '<div class="sig-desc">' + (lead.no_results ? 'No HR changes recorded.' : 'Source evidence needs verification.') + '</div>';
+    for (const event of events) {
+      const urls = [...new Set(event.source_urls || [])];
+      const sourceKey = urls[0] || event.independent_event_key;
+      const excerpt = excerpts.has(sourceKey) ? '' : hrEvidenceExcerpt(event);
+      if (excerpt) excerpts.add(sourceKey);
+      html += '<div class="hr-accepted-evidence"><div class="sig-label">' + escHtml(labels[event.event_type] || 'HR update') + '</div>' +
+        (event.event_subject ? '<div class="sig-desc">' + escHtml(event.event_subject) + (event.person_title ? ' · ' + escHtml(event.person_title) : '') + '</div>' : '') +
+        (excerpt ? '<p class="hr-evidence-excerpt">“' + escHtml(excerpt) + '”</p>' : '') +
+        '<div class="sig-meta"><span class="cost-chip">' + escHtml(researchDate(event.publication_date || event.event_date)) + '</span>' + urls.map(url => researchSource(url)).join(' · ') + '</div></div>';
+    }
+    if (lead.preview) html += companyConcept(lead.preview);
+    for (const concept of lead.pending_previews || []) html += companyConcept(concept);
+    html += '<details class="research-details"><summary>Research tools and history</summary>' + (lead.no_results ? '' : researchAudit(lead)) +
+      '<form class="hr-collect-form"><label class="form-label" for="hr-source-links">Public HR news links (optional)</label><textarea class="form-input" id="hr-source-links" rows="2" placeholder="Leave empty to discover public sources"></textarea><button class="btn btn-secondary btn-sm" type="submit" ' + (data.running ? 'disabled' : '') + '>Research HR changes</button><p class="hr-run-message" role="status"></p></form>';
+    if (!lead.preview) { const event = events.find(event => event.strength === 'strong' && event.person_title); if (event) html += '<button class="btn btn-secondary btn-sm hr-preview-action" data-person="' + escHtml(event.event_subject) + '" data-role="' + escHtml(event.person_title) + '">Write research preview</button>'; }
+    html += '</details></div></section>';
+  }
+  el.innerHTML = html + '</div>';
+  el.querySelectorAll('.hr-collect-form').forEach(form => form.addEventListener('submit', async event => {
+    event.preventDefault(); const button = form.querySelector('button'); button.disabled = true;
+    const result = await api('/api/hr-research/' + encodeURIComponent(companyId) + '/collect', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({source_urls:form.querySelector('textarea').value.split('\n').map(url => url.trim()).filter(Boolean)})});
+    form.querySelector('.hr-run-message').textContent = result && result.success ? 'Research started.' : failMsg(result, 'Research could not start.'); button.disabled = false;
+  }));
+  el.querySelectorAll('.hr-preview-action').forEach(button => button.addEventListener('click', async () => {
+    button.disabled = true;
+    const result = await api('/api/hr-research/' + encodeURIComponent(companyId) + '/preview', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({person_name:button.dataset.person,person_title:button.dataset.role})});
+    if (result && result.success) await loadHrEvidence(targetId, companyId);
+    else { button.disabled = false; showToast(failMsg(result, 'No verified preview could be written.'), 'error'); }
+  }));
+}
+
+async function loadFundingResearch(companyId, domain) {
+  const el = document.getElementById('company-funding-research');
+  if (!el || !companyId) return;
+  const data = await api('/api/funding-research');
+  if (!data || data.error) { el.innerHTML = '<p class="muted">Funding research could not be loaded. Reopen this company to try again.</p>'; return; }
+  const records = (data.records || []).filter(row => row.company_id === companyId || (domain && row.payload?.domain?.toLowerCase() === domain.toLowerCase()));
+  if (!records.length) { el.innerHTML = ''; return; }
+  let html = '<div class="subhead">Funding</div><div class="card flush">';
+  for (const row of records) {
+    const validated = (row.events || []).length > 0;
+    const events = validated ? row.events : row.payload.funding_events || [];
+    html += '<section class="sig-row research-row"><div class="sig-main">';
+    for (const event of events) html += '<div class="sig-label">' + escHtml(event.amount_display || (validated ? 'Financing announced' : 'Funding alert')) + '</div><div class="sig-meta"><span class="cost-chip">' + escHtml(researchDate(event.announcement_date)) + '</span>' + (validated ? '' : researchChip('Source check pending', 'idle')) + researchSource(event.source_url) + '</div>';
+    if (row.senior_person) html += '<p>' + escHtml(row.senior_person.name) + ' · ' + escHtml(row.senior_person.title) + '</p>';
+    else html += '<p>Current People / HR leader still needs verification.</p>';
+    if (row.current_relationship_hold) html += '<p>Communication held · ' + escHtml(row.current_relationship_hold) + '</p>';
+    if (row.concept) html += companyConcept(row.concept);
+    html += '<details class="research-details"><summary>Research history</summary>' + researchAudit(row);
+    if (!row.current_relationship_hold) html += '<button class="btn btn-secondary btn-sm funding-review" data-entry="' + escHtml(row.id) + '" ' + (row.user_reviewed ? 'disabled' : '') + '>' + (row.user_reviewed ? 'Research reviewed' : 'Mark research reviewed') + '</button>';
+    html += '</details></div></section>';
+  }
+  el.innerHTML = html + '</div>';
+  el.querySelectorAll('.funding-review').forEach(button => button.addEventListener('click', async () => {
+    button.disabled = true;
+    const result = await api('/api/funding-research/' + encodeURIComponent(button.dataset.entry) + '/review', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm_review:true})});
+    if (result && result.success) await loadFundingResearch(companyId, domain);
+    else { button.disabled = false; showToast(failMsg(result, 'Research remains held'),'error'); }
+  }));
+}
+
+async function loadResearchRuntime() {
+  const el = document.getElementById('research-runtime'); if (!el) return;
+  if (el.contains(document.activeElement)) return;
+  const expanded = !!el.querySelector('details[open]');
+  const data = await api('/api/research-runtime');
+  if (!data || data.error) { el.innerHTML = '<div class="card"><p class="muted">Research status unavailable. Refresh to check.</p></div>'; const indicator = document.getElementById('research-indicator'); if (indicator) indicator.textContent = 'Research status unavailable'; return; }
+  const labels = {running:'Research running', stopped:'Research stopped', waiting_budget:'Research waiting · daily limit', waiting_evidence:'Research waiting · more evidence needed', waiting_lease:'Research waiting · another run is active', recovering:'Research recovering', stopping:'Research stopping', error:'Research needs attention'};
+  const label = labels[data.status] || 'Research status unknown';
+  const indicator = document.getElementById('research-indicator');
+  if (indicator) indicator.textContent = label;
+  el.innerHTML = '<div class="card flush"><div class="sig-row research-row"><div class="sig-main"><div class="sig-label">Harvey research</div><div class="sig-desc">Funding first, then HR changes. Concepts wait for your review.</div><div class="sig-meta">' + researchChip(label, data.status === 'running' ? 'active' : 'idle') + (data.sending_paused === true ? researchChip('Sending paused', 'waiting') : data.sending_paused === false ? researchChip('Sending active', 'active') : researchChip('Sending status unavailable', 'waiting')) + '</div>' +
+    '<p class="sig-desc">' + (data.company ? escHtml(data.company) + ' · ' : '') + escHtml(data.processed || 0) + ' of ' + escHtml(data.total || 0) + ' processed' + (data.last_active_at ? ' · Last activity ' + formatDate(data.last_active_at) : '') + '</p>' +
+    '<details class="research-details"><summary>Run details</summary><p>' + escHtml(data.last_result || 'No result recorded yet.') + '</p><p>' + escHtml(data.phase || '') + (data.next_check_at ? ' · Next check ' + formatDate(data.next_check_at) : '') + '</p><p>Context credits today: ' + escHtml(data.budget?.context_used ?? 'unknown') + '/' + escHtml(data.budget?.context_daily_limit ?? 'unknown') + ' · Concepts today: ' + escHtml(data.budget?.concepts_today ?? 'unknown') + '/' + escHtml(data.budget?.concept_daily_limit ?? 'unknown') + '</p><p>Research runs while this computer and Harvey are available.</p></details></div><div class="sig-decide"><button id="research-runtime-action" class="btn btn-secondary btn-sm">' + (data.desired_on ? 'Stop research' : 'Start research') + '</button></div></div></div>';
+  if (expanded) el.querySelector('details').open = true;
+  el.querySelector('button').addEventListener('click', async event => {
+    const button = event.currentTarget; button.disabled = true;
+    const result = await api('/api/research-runtime/' + (data.desired_on ? 'stop' : 'start'), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data.desired_on ? {confirm_stop:true} : {confirm_research_only:true})});
+    if (result && !result.error && result.success !== false) { button.blur(); await loadResearchRuntime(); }
+    else { button.disabled = false; showToast(failMsg(result, 'Research status could not be changed.'), 'error'); }
+  });
+}

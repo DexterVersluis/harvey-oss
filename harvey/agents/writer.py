@@ -9,7 +9,6 @@ Steps 2-3 stay campaign-level (proof point + breakup are less personal by
 design). Every draft still passes the deterministic pre-send gate.
 """
 
-import json
 import logging
 import re
 from datetime import datetime, timezone
@@ -88,6 +87,11 @@ class Writer:
                 "Writer: No prospects with deliverable (verified/risky) emails yet."
             )
             return
+
+        if getattr(getattr(self.config, "icp", None), "require_hr_change", False):
+            from harvey.hr_research import eligible_company
+            prospects_with_email = [p for p in prospects_with_email
+                if await eligible_company(self.state, p.company_id, self.config)]
 
         # Batch prospects into campaign groups (by industry/title for relevance)
         batches = self._group_prospects(prospects_with_email)
@@ -272,6 +276,10 @@ class Writer:
 
     async def _write_personal_email(self, prospect) -> dict | None:
         """One grounded draft for one person. Facts in, one email out."""
+        if getattr(getattr(self.config, "icp", None), "require_hr_change", False):
+            from harvey.hr_research import eligible_company
+            if not await eligible_company(self.state, prospect.company_id, self.config):
+                return None
         inbox_rule = ""
         if prospect.is_company_inbox:
             facts = [

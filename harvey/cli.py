@@ -129,7 +129,12 @@ def cmd_run(args):
     """Start Harvey's heartbeat loop."""
     from harvey.main import main
 
-    main()
+    if getattr(args, "dry_run", False):
+        from harvey import dry_run
+
+        dry_run.enable()
+        print("\n  Dry run: one cycle, nothing is sent. Sending is blocked for this run only.\n")
+    main(send_only_mode=getattr(args, "send_only", False))
 
 
 def cmd_train(args):
@@ -169,6 +174,68 @@ def cmd_train(args):
 
     trainer = Trainer(brain_config=brain_config)
     asyncio.run(trainer.train(url, max_pages=args.max_pages))
+
+
+def cmd_hr_research(args):
+    """Bounded HR evidence collection; no worker or sender is started."""
+    from harvey.campaign import require
+    require("hr_research")
+    import asyncio
+    import json
+    from harvey.state import StateManager
+    from harvey.config import load_config
+    from harvey.hr_research import HrResearch, lead_review, research_brain
+    async def run():
+        state = StateManager(); await state.init_db()
+        config = load_config()
+        company = await state.get_company_by_domain(args.domain)
+        if not company:
+            raise SystemExit("Add the company in Harvey before collecting HR evidence.")
+        report = await HrResearch(state, config, research_brain(state, config)).collect(company.id, args.source)
+        print(json.dumps({"run": report, "leads": await lead_review(state, config)}, indent=2))
+    asyncio.run(run())
+
+
+
+
+def cmd_funding_intake(args):
+    import asyncio, json
+    from pathlib import Path
+    from harvey.state import StateManager
+    from harvey.config import load_config
+    from harvey.hr_research import research_brain
+    from harvey.funding_intake import import_handoff, FundingResearch, funding_status
+    async def run():
+        state=StateManager();await state.init_db();config=load_config()
+        if args.file:
+            path=Path(args.file)
+            if path.stat().st_size>1000000:raise ValueError("Funding handoff exceeds1MB")
+            result=await import_handoff(state,json.loads(path.read_text(encoding="utf-8")),config)
+        elif args.process:
+            result=await FundingResearch(state,config,research_brain(state,config),fallback_credits=args.source_fallback_credits).process(args.limit,domains=args.company_domain)
+        else:result=await funding_status(state,config)
+        print(json.dumps(result,ensure_ascii=False))
+    asyncio.run(run())
+
+
+def cmd_hr_research_daily(args):
+    """One due local-calendar batch; Codex owns the schedule."""
+    import asyncio
+    import json
+    from harvey.state import StateManager
+    from harvey.config import load_config
+    from harvey.hr_daily import DailyHrResearch, daily_status
+    from harvey.hr_research import research_brain
+    async def run():
+        state = StateManager(); await state.init_db(); config = load_config()
+        if args.status:
+            result = await daily_status(state)
+        else:
+            runner = DailyHrResearch(state, config, research_brain(state, config))
+            result = await runner.configure(args.configure_automation, args.schedule_status) if args.configure_automation else await runner.run(args.trial)
+        # No credentials, email addresses, raw source text or private inbox data.
+        print(json.dumps(result, ensure_ascii=False))
+    asyncio.run(run())
 
 
 def cmd_dashboard(args):
@@ -455,7 +522,8 @@ def cmd_microsoft(args):
     env = load_env()
     if args.microsoft_action == "auth":
         from harvey.integrations.microsoft import run_auth_flow
-        ok = run_auth_flow(env.m365_client_id, env.m365_tenant_id)
+        ok = run_auth_flow(env.m365_client_id, env.m365_tenant_id,
+                           loopback_port=env.m365_loopback_port)
         sys.exit(0 if ok else 1)
 
     if args.microsoft_action == "test":
@@ -468,6 +536,182 @@ def cmd_microsoft(args):
             print(f"\n  {'✓' if ok else '✗'} {detail}\n")
             sys.exit(0 if ok else 1)
         asyncio.run(_test())
+
+
+def cmd_stage_crm_contacts(args):
+    """Stage CRM lead contacts (a JSON export from the CRM MCP read) in the Outbox."""
+    import json
+    from harvey.config import load_config, load_env
+    from harvey.crm_contacts import stage_crm_contacts
+    from harvey.state import StateManager
+
+    async def _stage():
+        state = StateManager()
+        await state.init_db()
+        with open(args.file, encoding="utf-8") as fh:
+            contacts = json.load(fh)
+        rows = await stage_crm_contacts(state, load_config(), load_env(), contacts)
+        for row in rows:
+            print("  " + row["status"].ljust(15), row["domain"].ljust(28),
+                  row.get("name", ""), row.get("to_email", ""), row.get("email_status", ""))
+
+    asyncio.run(_stage())
+
+
+def cmd_discover_leads(args):
+    """Find new senior people in the campaign pack's audience via Context and stage them in the Outbox."""
+    from datetime import date
+    from harvey.config import load_config, load_env
+    from harvey.lead_discovery import discover
+    from harvey.state import StateManager
+
+    async def _discover():
+        state = StateManager()
+        await state.init_db()
+        report = await discover(state, load_config(), load_env(),
+                                "lead-discovery:" + date.today().isoformat(), target=args.target)
+        for row in report["staged"]:
+            print("  staged  ", row["domain"].ljust(28), row["name"], row["to_email"], row["email_status"])
+        print(f"\n  {len(report['staged'])} staged, {report['parked']} parked (address not verified yet), "
+              f"{report['no_address']} without address, {report.get('not_in_sector', 0)} outside the sector, "
+              f"{report['pages']} Context pages, {report.get('rejected', 0)} rejected by Context, "
+              f"{report.get('unresolved', 0)} skipped with an unresolved earlier outcome (cursor dropped)."
+              + (f" Stopped: {report['stopped']}" if report["stopped"] else ""))
+
+    asyncio.run(_discover())
+
+
+def cmd_relationship_holds(args):
+    """Show or record the relationship-hold review (domains never to contact)."""
+    from harvey import relationship_holds as rh
+    from harvey.state import StateManager
+
+    async def _run():
+        state = StateManager()
+        await state.init_db()
+        if args.review:
+            remove = {}
+            for item in args.remove:
+                domain, sep, reason = item.partition("=")
+                if not sep:
+                    raise SystemExit("  --remove takes DOMAIN=REASON")
+                remove[domain] = reason
+            try:
+                change = await rh.review(state, source=args.source, add=args.add, remove=remove,
+                                         customer_coverage=args.customer_coverage)
+            except rh.HoldReviewError as exc:
+                raise SystemExit("  " + str(exc))
+            print(f"  Review recorded at {change['observed_at']}: {change['domains']} domains held.")
+            for domain in change["added"]:
+                print("  added   ", domain)
+            for domain, reason in change["removed"].items():
+                print("  removed ", domain, "-", reason)
+        info = await rh.status(state)
+        state_word = "current" if info["current"] else "REVIEW NEEDED"
+        print(f"  Relationship holds: {info['domains']} domains, reviewed {info['observed_at'] or 'never'}"
+              f" ({state_word}" + (f", {info['days_left']} days left)" if info["days_left"] is not None else ")"))
+
+    asyncio.run(_run())
+
+
+def cmd_assign_senders(args):
+    """Give staged Outbox concepts a sender mailbox, within today's capacity."""
+    from harvey.config import load_config
+    from harvey.outbox_senders import assign_senders
+    from harvey.state import StateManager
+
+    async def _assign():
+        state = StateManager()
+        await state.init_db()
+        report = await assign_senders(state, load_config())
+        print(f"  {report['assigned']} assigned, {report['waiting']} waiting.")
+        for reason, n in report["reasons"].items():
+            print(f"    {n} × {reason}")
+
+    asyncio.run(_assign())
+
+
+def cmd_offer_requests(args):
+    """List topic assets mails have offered, for the copywriters to make."""
+    import json
+    from harvey.signal_hooks import REQUESTS
+    from harvey.state import StateManager
+
+    async def _list():
+        state = StateManager()
+        await state.init_db()
+        requests = json.loads(await state.get_setting(REQUESTS) or "{}")
+        if not requests:
+            print("  No topic assets offered yet.")
+        for offer, row in sorted(requests.items(), key=lambda kv: -kv[1]["count"]):
+            print(f"  {row['count']:>3}  {offer}  (since {row['first']}): " + ", ".join(row["companies"][:8]))
+
+    asyncio.run(_list())
+
+
+def cmd_verify_again(args):
+    """Verify guessed addresses again: stage parked concepts, restore Outbox items."""
+    from harvey.address_retry import recheck_outbox, retry_parked
+    from harvey.config import load_config, load_env
+    from harvey.state import StateManager
+
+    async def _run():
+        state = StateManager()
+        await state.init_db()
+        config, env = load_config(), load_env()
+        outbox = await recheck_outbox(state, env, config=config)
+        parked = await retry_parked(state, config, env)
+        print(f"  Outbox: {outbox['restored']} restored, {outbox['waiting']} still waiting, "
+              f"{outbox['cancelled']} cancelled (invalid).")
+        print(f"  Parked: {parked['staged']} staged, {parked['still_parked']} still parked, "
+              f"{parked['no_address']} without address.")
+
+    asyncio.run(_run())
+
+
+def cmd_draft_follow_ups(args):
+    """Draft the follow-ups that are due and put them in the Outbox for review."""
+    from harvey.config import load_config
+    from harvey.follow_ups import draft_due
+    from harvey.state import StateManager
+
+    async def _run():
+        state = StateManager()
+        await state.init_db()
+        r = await draft_due(state, load_config())
+        print(f"  {r['drafted']} drafted ({r['new_signal']} with a new signal), "
+              f"{r['stopped']} stopped (reply or waiting), {r['not_due']} not due yet.")
+
+    asyncio.run(_run())
+
+
+def cmd_daily_report(args):
+    """Today's cold outreach in numbers (the operator's local day), as JSON."""
+    import json
+    from datetime import date
+    from harvey.config import load_env
+    from harvey.daily_report import build
+    from harvey.state import StateManager
+
+    async def _run():
+        state = StateManager()
+        await state.init_db()
+        if args.since:
+            from harvey.daily_report import period
+            end = date.fromisoformat(args.day) if args.day else None
+            from harvey.daily_report import ZONE
+            from datetime import datetime
+            end = end or datetime.now(ZONE).date()
+            print(json.dumps(await period(state, date.fromisoformat(args.since), end), indent=2))
+            return
+        day = date.fromisoformat(args.day) if args.day else None
+        report = await build(state, load_env(), day)
+        if not args.day:
+            from harvey.daily_report import save_snapshot
+            await save_snapshot(state, report)
+        print(json.dumps(report, indent=2))
+
+    asyncio.run(_run())
 
 
 def cmd_outbox(args):
@@ -942,6 +1186,43 @@ def cmd_sending(args):
     asyncio.run(_run())
 
 
+def cmd_mailboxes(args):
+    from harvey.config import load_config, load_env
+    from harvey.state import StateManager, DB_PATH
+    from harvey.mailboxes import MailboxService
+    import json
+    async def run():
+        config,env=load_config(),load_env()
+        if args.mailbox_action=='migrate':
+            from harvey.mail_migration import migrate_local_state
+            print(json.dumps(await migrate_local_state(DB_PATH.parent,config,env),indent=2))
+            return
+        if args.mailbox_action in ('auth','test','pause','resume','disconnect') and not args.mailbox_id:
+            raise ValueError('Mailbox ID is required; use harvey mailboxes list to find it')
+        state=StateManager();await state.init_db()
+        service=MailboxService(state,config,env)
+        if args.mailbox_action=='list':
+            print(json.dumps(await service.list(),indent=2))
+        elif args.mailbox_action=='add':
+            print(json.dumps(await service.create(provider=args.provider,email=args.email,label=args.label or args.email,auth_profile=args.auth_profile),indent=2))
+        elif args.mailbox_action=='auth':
+            result=await service.auth(args.mailbox_id)
+            print('Mailbox connected.' if result['ok'] else 'Mailbox connection failed.')
+        elif args.mailbox_action=='test':
+            result=await service.test(args.mailbox_id)
+            print(result['detail'])
+        elif args.mailbox_action in ('pause','resume'):
+            await service.update(args.mailbox_id,paused=args.mailbox_action=='pause')
+            print('Mailbox updated; inbox monitoring continues.')
+        elif args.mailbox_action=='disconnect':
+            await service.disconnect(args.mailbox_id,args.pending_action)
+            print('Mailbox disconnected; history retained.')
+    try:
+        asyncio.run(run())
+    except (ValueError,RuntimeError,KeyError,OSError) as e:
+        print(str(e));raise SystemExit(2)
+
+
 def main():
     from harvey.textio import utf8_stdio
     utf8_stdio()
@@ -964,6 +1245,10 @@ def main():
 
     # harvey run
     sub = subparsers.add_parser("run", help="Start Harvey's heartbeat loop")
+    sub.add_argument("--send-only", action="store_true",
+                     help="Only read replies and send approved email; no prospecting or writing")
+    sub.add_argument("--dry-run", action="store_true",
+                     help="Run one cycle with sending blocked, then stop; nothing is sent")
     sub.set_defaults(func=cmd_run)
 
     # harvey train <url>
@@ -986,6 +1271,30 @@ def main():
         help="Codex reasoning effort (minimal/low/medium/high/xhigh)",
     )
     sub.set_defaults(func=cmd_train)
+
+    sub = subparsers.add_parser("hr-research", help="Collect public HR evidence without starting sending")
+    sub.add_argument("domain", help="An existing company domain")
+    sub.add_argument("--source", action="append", default=[], help="Public source URL; omit for up to three free searches")
+    sub.set_defaults(func=cmd_hr_research)
+
+    sub = subparsers.add_parser("funding-intake", help="Import dated CRM funding snapshots or process the native research queue")
+    action=sub.add_mutually_exclusive_group(required=True)
+    action.add_argument("--file", help="Version1 MCP/operator JSON handoff; import only, no external calls")
+    action.add_argument("--process", action="store_true", help="Verify queued public evidence and prepare review concepts")
+    action.add_argument("--status", action="store_true")
+    sub.add_argument("--limit", type=int, default=2, help="One to ten companies")
+    sub.add_argument("--company-domain", action="append", default=[], help="Optional explicit company selection for a bounded intake")
+    sub.add_argument("--source-fallback-credits", type=int, choices=range(0,6), default=0, help="Explicit bounded first-intake Markdown fallback; default0")
+    sub.set_defaults(func=cmd_funding_intake)
+
+    sub = subparsers.add_parser("hr-research-daily", help="Run today's due research-only batch or inspect its status")
+    action = sub.add_mutually_exclusive_group(required=True)
+    action.add_argument("--trial", metavar="ID", help="One idempotent research trial, capped at100source credits across restarts and dates")
+    action.add_argument("--due", action="store_true", help="At or after 09:00 in operator.timezone (campaign pack), claim today once; never replay missed days")
+    action.add_argument("--status", action="store_true", help="Read last attempt, next due, budgets and queued reviews")
+    action.add_argument("--configure-automation", metavar="ID", help="Record the existing Claude scheduled task ID; does not create a schedule")
+    sub.add_argument("--schedule-status", choices=("paused", "active"), default="paused", help="Mirror the actual Claude scheduled task state; does not activate it")
+    sub.set_defaults(func=cmd_hr_research_daily)
 
     # harvey dashboard
     sub = subparsers.add_parser("dashboard", help="Open the web dashboard")
@@ -1020,6 +1329,16 @@ def main():
     sub.add_argument("--all", action="store_true", help="Export the raw list without filters, including opted-out contacts (not for outreach)")
     sub.set_defaults(func=cmd_export)
 
+    sub = subparsers.add_parser("mailboxes", help="Manage shared mailboxes and offline state upgrade")
+    sub.add_argument("mailbox_action",choices=["list","add","auth","test","pause","resume","disconnect","migrate"])
+    sub.add_argument("mailbox_id",nargs="?")
+    sub.add_argument("--provider",choices=["gmail","microsoft"])
+    sub.add_argument("--email",default="")
+    sub.add_argument("--label",default="")
+    sub.add_argument("--auth-profile",default="")
+    sub.add_argument("--pending-action",choices=["hold","cancel"],default="hold")
+    sub.set_defaults(func=cmd_mailboxes)
+
     # harvey gmail auth|test
     sub = subparsers.add_parser("gmail", help="Gmail provider setup")
     sub.add_argument("gmail_action", choices=["auth", "test"],
@@ -1038,6 +1357,41 @@ def main():
     sub.add_argument("--approve-all", action="store_true", help="Approve all pending")
     sub.add_argument("--reject", metavar="ID", default="", help="Reject one item")
     sub.set_defaults(func=cmd_outbox)
+
+    sub = subparsers.add_parser("stage-crm-contacts", help="Stage CRM lead contacts in the Outbox for review")
+    sub.add_argument("file", help="JSON list of CRM contacts")
+    sub.set_defaults(func=cmd_stage_crm_contacts)
+
+    sub = subparsers.add_parser("discover-leads", help="Find new people in the campaign pack's audience (Context) for the Outbox")
+    sub.add_argument("--target", type=int, default=20, help="New Outbox items to aim for (default 20)")
+    sub.set_defaults(func=cmd_discover_leads)
+
+    sub = subparsers.add_parser("relationship-holds",
+                                help="Show or record the relationship-hold review (domains never contacted)")
+    sub.add_argument("--review", action="store_true", help="Record a review done against the CRM now")
+    sub.add_argument("--source", default="", help="Where the review came from (required with --review)")
+    sub.add_argument("--add", nargs="*", default=[], metavar="DOMAIN", help="Domains to add to the hold list")
+    sub.add_argument("--remove", nargs="*", default=[], metavar="DOMAIN=REASON",
+                     help="Domains the CRM clearly no longer protects, each with its reason")
+    sub.add_argument("--customer-coverage", default="", help="PASS / WARN / NOT VERIFIED (default: keep)")
+    sub.set_defaults(func=cmd_relationship_holds)
+
+    sub = subparsers.add_parser("assign-senders", help="Give staged Outbox concepts a sender mailbox")
+    sub.set_defaults(func=cmd_assign_senders)
+
+    sub = subparsers.add_parser("daily-report", help="Today's cold outreach in numbers (JSON)")
+    sub.add_argument("--day", default="", help="YYYY-MM-DD, the operator's local day (default today)")
+    sub.add_argument("--since", default="", help="YYYY-MM-DD: totals and per-day rows from this day to --day/today")
+    sub.set_defaults(func=cmd_daily_report)
+
+    sub = subparsers.add_parser("draft-follow-ups", help="Draft due follow-ups (4, 7, 3 working days) for review")
+    sub.set_defaults(func=cmd_draft_follow_ups)
+
+    sub = subparsers.add_parser("verify-again", help="Verify guessed addresses again and stage what now holds")
+    sub.set_defaults(func=cmd_verify_again)
+
+    sub = subparsers.add_parser("offer-requests", help="Topic assets mails offered that copywriters must make")
+    sub.set_defaults(func=cmd_offer_requests)
 
     # harvey sending pause|resume|status
     sub = subparsers.add_parser("discover", help="Find businesses matching your ICP")
@@ -1134,8 +1488,12 @@ def main():
     except Exception as e:
         # ConfigError and friends carry actionable messages — show them
         # cleanly instead of a raw traceback.
+        from harvey.campaign import FeatureDisabled
         from harvey.config import ConfigError
 
+        if isinstance(e, FeatureDisabled):
+            print(f"\n  Optional feature is off:\n  {e}\n")
+            sys.exit(1)
         if isinstance(e, ConfigError):
             print(f"\n  Configuration problem:\n  {e}\n")
         else:

@@ -12,12 +12,13 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 
 import aiosqlite
 import yaml
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.responses import (
     HTMLResponse, JSONResponse, PlainTextResponse, Response,
@@ -29,7 +30,8 @@ from harvey import dashboard_auth as auth  # noqa: E402
 from harvey.paths import PROJECT_ROOT  # noqa: E402
 from harvey.pidfile import LOCK_FILE, loop_lock_held, pid_alive  # noqa: E402
 from harvey.textio import read_user_text  # noqa: E402
-DB_PATH = PROJECT_ROOT / "data" / "harvey.db"
+from harvey.state import DB_PATH as STATE_DB_PATH  # noqa: E402
+DB_PATH = STATE_DB_PATH
 ENV_FILE = PROJECT_ROOT / ".env"
 CONFIG_FILE = PROJECT_ROOT / "harvey.yaml"
 PID_FILE = PROJECT_ROOT / "data" / "harvey.pid"
@@ -50,7 +52,16 @@ def _resolve_config_file() -> Path:
 
 # No /docs, /redoc or /openapi.json: the API is for this UI only, and every
 # route except the static shell needs the token (see dashboard_auth).
-app = FastAPI(title="Harvey Dashboard", docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def _research_lifespan(app):
+    runtime = _research_runtime()
+    await runtime.restore()
+    try:
+        yield
+    finally:
+        await runtime.shutdown()
+
+app = FastAPI(title="Harvey Dashboard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=_research_lifespan)
 token_store = auth.TokenStore(TOKEN_FILE)
 app.add_middleware(auth.DashboardGuard, store=token_store)
 
@@ -197,7 +208,7 @@ async def get_setup_status():
     })
 
     # 2. Env file
-    env_vars = _read_env_file()
+    env_vars = dotenv_values(ENV_FILE)
     env_exists = ENV_FILE.exists() and bool(env_vars)
     checks.append({
         "id": "env_file", "label": "Environment file (.env)",
@@ -210,7 +221,7 @@ async def get_setup_status():
     provider = _current_provider()
 
     def _has(*keys):
-        return all((env_vars.get(k, "") or os.getenv(k, "")).strip() for k in keys)
+        return all((env_vars.get(k, os.getenv(k, "")) or "").strip() for k in keys)
 
     if provider == "gmail":
         provider_done = _has("GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET") and \
@@ -229,8 +240,31 @@ async def get_setup_status():
         instantly_key = env_vars.get("INSTANTLY_API_KEY", "") or os.getenv("INSTANTLY_API_KEY", "")
         provider_done = bool(instantly_key) and instantly_key != "your_instantly_api_key_here"
         provider_help = "Enter your Instantly API key in Settings."
+    provider_label = f"Email provider configured ({provider})"
+    # Shared accounts publish verified identity only after their private token.
+    # Legacy channels.email.provider is not the sender pool's configuration.
+    try:
+        from harvey.mailboxes import MailboxService
+        setup_state = _state()
+        await setup_state.init_db()
+        setup_mailboxes = await setup_state.list_mailboxes()
+        if setup_mailboxes:
+            token_paths = MailboxService(setup_state, None, None)
+            connected = sum(
+                bool(m.get("verified"))
+                and m.get("connection_status") == "connected"
+                and token_paths.token_path(m["id"]).is_file()
+                for m in setup_mailboxes
+            )
+            provider_done = connected == len(setup_mailboxes)
+            provider_label = f"Shared mailboxes ({connected}/{len(setup_mailboxes)} connected)"
+            provider_help = "Connect and verify each account in Settings → Mailboxes."
+    except Exception:
+        provider_done = False
+        provider_label = "Mailbox connection status unavailable"
+        provider_help = "Open Settings → Mailboxes to check the account registry."
     checks.append({
-        "id": "email_provider", "label": f"Email provider configured ({provider})",
+        "id": "email_provider", "label": provider_label,
         "done": provider_done,
         "required": True,
         "help": provider_help,
@@ -390,6 +424,7 @@ async def get_settings():
         "reoon_api_key_set": is_set("REOON_API_KEY"),
         "zerobounce_api_key_set": is_set("ZEROBOUNCE_API_KEY"),
         "hunter_api_key_set": is_set("HUNTER_API_KEY"),
+        "context_dev_api_key_set": is_set("CONTEXT_DEV_API_KEY"),
     }
 
 
@@ -527,6 +562,43 @@ async def get_companies():
         FROM companies c ORDER BY c.created_at DESC LIMIT 200
     """)
     return rows
+
+
+@app.get("/api/companies/{company_id}/people-review")
+async def get_company_people_review(company_id: str):
+    state = _state()
+    await state.init_db()
+    company = await state.get_company(company_id)
+    if not company:
+        return _refuse("Company not found.", 404)
+    try:
+        review = json.loads(await state.get_setting("context:qualified:" + company_id) or "{}")
+    except ValueError:
+        review = {}
+    try:
+        snapshot = json.loads(await state.get_setting("context:relationship_holds") or "{}")
+    except ValueError:
+        snapshot = {}
+    return {"review": review, "domain": company.domain,
+            "relationship_reviewed_at": snapshot.get("observed_at", ""),
+            "initial_credits_used": int(await state.get_setting("context:credits:total") or 0),
+            "initial_credit_limit": 200,
+            "source_url": company.source_url, "company_size": company.company_size}
+
+
+@app.post("/api/companies/{company_id}/people-review")
+async def approve_company_people_review(company_id: str, request: Request):
+    from harvey.company_review import approve_company_people, CompanyReviewError
+    state = _state()
+    await state.init_db()
+    try:
+        body = await request.json()
+        review = await approve_company_people(state, company_id, body, _mailbox_config())
+    except KeyError:
+        return _refuse("Company not found.", 404)
+    except (CompanyReviewError, ValueError) as exc:
+        return _refuse(str(exc), 409)
+    return {"success": True, "review": review}
 
 
 @app.get("/api/companies/{company_id}/contacts")
@@ -976,6 +1048,10 @@ async def _with_context(items: list[dict]) -> list[dict]:
                 value = r["value_text"]
             elif r["value_num"] is None:
                 value = ""
+            elif r["signal_code"] == "HIRING_ROLE":
+                # A count of 0 means "no relevant role open now": it clears an
+                # older sighting but isn't a fact worth showing next to a draft.
+                value = ""
             else:
                 value = "yes" if r["value_num"] else "no"
             key = (r["company_id"], r["label"])
@@ -987,7 +1063,9 @@ async def _with_context(items: list[dict]) -> list[dict]:
                 values = values + [value]
             latest[key] = (seen, values)
         for (company_id, label), (_, values) in latest.items():
-            signals.setdefault(company_id, {})[label] = ", ".join(v for v in values if v)
+            shown = ", ".join(v for v in values if v)
+            if shown:
+                signals.setdefault(company_id, {})[label] = shown
 
     for item in items:
         p = people.get(item.get("prospect_id")) or {}
@@ -1009,7 +1087,7 @@ async def _with_context(items: list[dict]) -> list[dict]:
 
 
 @app.get("/api/outbox")
-async def get_outbox_api():
+async def get_outbox_api(mailbox_id: str = ""):
     """Outbox queue + kill-switch state for the Outbox tab."""
     try:
         state = _state()
@@ -1021,16 +1099,18 @@ async def get_outbox_api():
             **_compliance_view(),
             "paused": await state.get_setting("sending_paused"),
             "pending": await _with_context(
-                await state.get_outbox(status="pending_review", limit=100)),
+                await state.get_outbox(status="pending_review", limit=100, mailbox_id=mailbox_id or None)),
             # Mail going out right now leads the list.
-            "approved": (await state.get_outbox(status="sending", limit=10)
-                         + await state.get_outbox(status="approved", limit=50)),
+            "approved": (await state.get_outbox(status="sending", limit=10, mailbox_id=mailbox_id or None)
+                         + await state.get_outbox(status="approved", limit=50, mailbox_id=mailbox_id or None)),
             "sent": (await query_db(
-                "SELECT * FROM outbox WHERE status = 'sent' "
-                "ORDER BY sent_at DESC LIMIT 25")),
+                "SELECT * FROM outbox WHERE status = 'sent' " +
+                ("AND mailbox_id = ? " if mailbox_id else "") +
+                "ORDER BY sent_at DESC LIMIT 25", (mailbox_id,) if mailbox_id else ())),
             "failed": (await query_db(
-                "SELECT * FROM outbox WHERE status IN ('failed','rejected','cancelled') "
-                "ORDER BY updated_at DESC LIMIT 25")),
+                "SELECT * FROM outbox WHERE status IN ('failed','rejected','cancelled') " +
+                ("AND mailbox_id = ? " if mailbox_id else "") +
+                "ORDER BY updated_at DESC LIMIT 25", (mailbox_id,) if mailbox_id else ())),
         }
     except Exception as e:
         return {"error": str(e)}
@@ -1106,6 +1186,9 @@ async def outbox_approve(item_id: str):
     try:
         state = _state()
         await state.init_db()
+        item = await state.get_outbox_item(item_id)
+        if item and not item.get("mailbox_id") and await state.list_mailboxes():
+            return JSONResponse({"success": False, "message": "A sender must be assigned before approval."}, status_code=409)
         n = await state.approve_outbox(item_id)
         return {"success": bool(n)}
     except Exception as e:
@@ -1372,6 +1455,8 @@ async def sending_toggle(action: str):
         if action == "pause":
             await state.set_setting("sending_paused", "paused from dashboard")
         else:
+            if await state.get_setting("research_only") == "1":
+                return _refuse("Research-only delivery lock is active. Explicitly release research-only mode after reviewing the evidence.", 409)
             await state.set_setting("sending_paused", "")
             await state.set_setting("bounce_count", "0")
         return {"success": True}
@@ -1507,14 +1592,14 @@ async def undo_opt_out(prospect_id: str, request: Request):
 
 
 @app.get("/api/conversations")
-async def get_conversations():
+async def get_conversations(mailbox_id: str = ""):
     rows = await query_db("""
         SELECT c.*, p.first_name, p.last_name, p.email as prospect_email, p.company,
                p.status as prospect_status
         FROM conversations c
         LEFT JOIN prospects p ON c.prospect_id = p.id
-        ORDER BY c.updated_at DESC LIMIT 100
-    """)
+    """ + (" WHERE c.mailbox_id = ?" if mailbox_id else "") +
+        " ORDER BY c.updated_at DESC LIMIT 100", (mailbox_id,) if mailbox_id else ())
     # The stored thread holds replies and Harvey's answers; the cold emails
     # a reply answers live in the Outbox. Attach those (sent ones only) and
     # any answer still waiting for approval, so the page shows the exchange.
@@ -1522,7 +1607,7 @@ async def get_conversations():
     emails: dict[str, list] = {}
     if pids:
         for e in await query_db(
-                "SELECT prospect_id, campaign_id, step, subject, body, sent_at FROM outbox "
+                "SELECT prospect_id, campaign_id, mailbox_id, from_email, step, subject, body, sent_at FROM outbox "
                 f"WHERE kind = 'sequence' AND status = 'sent' AND prospect_id IN ({_in(pids)}) "
                 "ORDER BY sent_at", tuple(pids)):
             emails.setdefault(e.pop("prospect_id"), []).append(e)
@@ -1540,7 +1625,8 @@ async def get_conversations():
         camp = row.get("campaign_id") or ""
         row["emails"] = [{k: v for k, v in e.items() if k != "campaign_id"}
                          for e in emails.get(row.get("prospect_id"), [])
-                         if not camp or e.get("campaign_id") == camp]
+                         if (not camp or e.get("campaign_id") == camp)
+                         and (not row.get("mailbox_id") or e.get("mailbox_id") == row["mailbox_id"])]
         row["draft"] = drafts.get(row["id"])
     return rows
 
@@ -1865,9 +1951,18 @@ async def get_live_status():
     no_site = companies - with_site
     profiled = await _scalar(
         f"SELECT COUNT(*) FROM companies WHERE {has_site} AND profile_checked_at IS NOT NULL")
+    # A business is checked once contact-finding ran, or once research found
+    # its person: a contact row, or an Outbox handoff (staged, parked waiting
+    # for address verification, or no address found).
     checked = await _scalar(
-        f"SELECT COUNT(*) FROM companies WHERE {has_site} "
-        "AND profile_checked_at IS NOT NULL AND prospects_checked_at IS NOT NULL")
+        f"SELECT COUNT(*) FROM companies c WHERE {has_site} "
+        "AND profile_checked_at IS NOT NULL AND (prospects_checked_at IS NOT NULL "
+        "OR EXISTS (SELECT 1 FROM prospects p WHERE p.company_id = c.id) "
+        # Key range 'outbox_handoff:<domain>:' up to '...;' (the next
+        # character), so the settings primary key is used.
+        "OR EXISTS (SELECT 1 FROM settings s "
+        "WHERE s.key > 'outbox_handoff:' || LOWER(c.domain) || ':' "
+        "AND s.key < 'outbox_handoff:' || LOWER(c.domain) || ';'))")
 
     prospects = await query_db("SELECT id, email, email_status, status FROM prospects")
     with_email = [p for p in prospects if p.get("email")]
@@ -2582,3 +2677,51 @@ def start_dashboard(host: str = "127.0.0.1", port: int = 5555):
         print("  not POSIX file modes.\n")
     uvicorn.run(app, host=bind, port=port, log_level="warning",
                 proxy_headers=False, server_header=False, date_header=False)
+
+
+# The account API shares the dashboard guard and isolated dependency seams.
+# Late-bound wrappers let tests supply a private database/config/environment.
+def _mailbox_config():
+    from harvey.config import load_config
+    return load_config(str(_resolve_config_file()))
+
+
+def _mailbox_env():
+    from harvey.config import load_env
+    return load_env()
+
+
+from harvey.mailbox_api import create_mailbox_router  # noqa: E402
+app.include_router(create_mailbox_router(
+    state_factory=lambda: _state(),
+    config_loader=lambda: _mailbox_config(),
+    env_loader=lambda: _mailbox_env(),
+))
+
+# Research-only actions use the existing authenticated loopback boundary.
+from harvey.hr_research_api import create_hr_research_router  # noqa: E402
+
+def _hr_brain(state):
+    from harvey.hr_research import research_brain
+    return research_brain(state, _mailbox_config())
+
+app.include_router(create_hr_research_router(
+    state_factory=lambda: _state(), config_loader=lambda: _mailbox_config(),
+    brain_factory=lambda state: _hr_brain(state),
+))
+
+# Separate research-only lifecycle; the outreach worker is never started here.
+from harvey.research_runtime import ResearchRuntime, create_research_runtime_router  # noqa: E402
+_research_controllers = {}
+
+def _research_runtime():
+    key = str(DB_PATH.resolve())
+    if key not in _research_controllers:
+        from harvey.state import StateManager
+        _research_controllers[key] = ResearchRuntime(
+            state_factory=lambda: StateManager(key), config_loader=lambda: _mailbox_config(),
+            brain_factory=lambda state: _hr_brain(state), env_loader=lambda: _mailbox_env(),
+        )
+    return _research_controllers[key]
+
+app.include_router(create_research_runtime_router(_research_runtime))

@@ -22,7 +22,7 @@ import httpx
 from harvey.public_http import public_http_client
 from harvey.startups import funding_text
 
-from harvey.collectors.ats import detect_board, matching_roles, read_board, role_keywords
+from harvey.collectors.ats import Posting, detect_board, matching_roles, read_board, role_keywords
 
 from harvey.collectors.discover import (
     name_from_domain, name_matches_domain, site_name_from_html,
@@ -220,6 +220,46 @@ def title_looks_like_role(text: str) -> bool:
     a person — requiring a role is the cheapest high-precision filter.
     """
     return bool(ROLE_HINT.search(text[:160]))
+
+
+# Careers-page text that is a button, banner or menu item, not a role:
+# "Apply now", "Contact sales", "We're hiring!", "View open positions".
+_CAREERS_CTA = re.compile(
+    r"^(?:apply|contact|talk|speak|chat|view|see|join|learn|explore|browse|search|"
+    r"find|get|book|request|schedule|read|discover|start|check|meet|why|life|our|"
+    r"open\s+(?:positions|roles|jobs)|current\s+(?:openings|roles|positions|jobs))\b"
+    r"|\bapply\b|\b(?:we(?:'|’)?re|we\s+are|now|actively|are\s+you)\s+hiring\b"
+    r"|\bhiring\b(?!\s+manager)|[!?>»→]\s*$",
+    re.I,
+)
+# Without configured roles, fall back to these trade titles.
+_TRADE_ROLE = re.compile(
+    r"\b(?:technician|installer|sales|manager|foreman|estimator|crew|representative)\b", re.I
+)
+
+
+def careers_page_roles(html: str, keywords: list[str], limit: int = 3) -> list[str]:
+    """Role titles listed on a careers page, at most ``limit``.
+
+    With keywords (``icp.hiring_signals`` or ICP titles) a title must match one
+    of them the way a job-board posting must. Buttons and banners such as
+    "Apply now" or "Contact sales" never count as a role.
+    """
+    roles: list[str] = []
+    for m in re.finditer(r"(?is)<(h[2-5]|a|li)[^>]*>\s*([^<]{6,70})\s*</\1>", _strip_code(html)):
+        t = re.sub(r"\s+", " ", html_unescape(m.group(2))).strip()
+        if not t or _CAREERS_CTA.search(t):
+            continue
+        if keywords:
+            if not matching_roles([Posting(title=t)], keywords):
+                continue
+        elif not _TRADE_ROLE.search(t):
+            continue
+        if t.lower() not in [r.lower() for r in roles]:
+            roles.append(t)
+        if len(roles) >= limit:
+            break
+    return roles
 
 
 def _strip_code(html: str) -> str:
@@ -919,20 +959,13 @@ class ProfileCollector:
         if board and not chtml:
             curl, chtml = await self._careers_page(site, home, domain)
         if chtml and self.wants("HIRING_ROLE"):
-            roles = []
-            for m in re.finditer(
-                r"(?is)<(h[2-5]|a|li)[^>]*>\s*([^<]{6,70})\s*</\1>", _strip_code(chtml)
-            ):
-                t = re.sub(r"\s+", " ", m.group(2)).strip()
-                if re.search(r"\b(hiring|apply|position|opening|wanted|"
-                             r"technician|installer|sales|manager|foreman|"
-                             r"estimator|crew|representative)\b", t, re.I):
-                    if t.lower() not in [r.lower() for r in roles]:
-                        roles.append(t)
-                if len(roles) >= 3:
-                    break
+            roles = careers_page_roles(chtml, getattr(self, "role_keywords", None) or [])
             for r in roles:
                 add("HIRING_ROLE", text=r, url=curl)
+            if not roles:
+                # The careers page was read and lists no relevant role: say so,
+                # so an older reading stops being the current view.
+                add("HIRING_ROLE", num=0, url=curl)
     async def _search_hit(self, company_id: str, code: str) -> bool:
         """Is the latest reading a preset search's hit? (see state.search_hit)"""
         if getattr(self, "state", None) is None:
@@ -1335,6 +1368,14 @@ async def profile_companies(state, companies: list[dict], config=None) -> tuple[
             n = await collector.run(companies, run_id=run_id)
         await state.finish_run(run_id, records=n, cost_usd=0.0)
         return n, run_id
+    except asyncio.CancelledError:
+        # Cut off by a time limit: close the run instead of leaving it
+        # "running" forever. Businesses read so far keep their results; the
+        # rest are read on a later cycle.
+        await asyncio.shield(state.finish_run(
+            run_id, status="stopped",
+            error="cut off by a time limit; the rest is read on a later cycle"))
+        raise
     except Exception as e:
         await state.finish_run(run_id, status="failed", error=str(e))
         raise

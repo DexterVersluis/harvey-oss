@@ -111,6 +111,18 @@ def test_parse_result_payload_json():
     assert payload["session_id"] == "f362e409-925c-4eb1-ba98-60484bb2dcf5"
 
 
+def test_parse_result_payload_message_list():
+    # Newer CLIs print every message; the last result message is the envelope.
+    messages = [{"type": "system", "subtype": "init"}, {"type": "assistant"}, SAMPLE_RESULT]
+    text, payload = Brain._parse_result_payload(json.dumps(messages))
+    assert text == "Hello from Claude"
+    assert payload["session_id"] == "f362e409-925c-4eb1-ba98-60484bb2dcf5"
+    # A JSON list reply with no result message stays verbatim
+    text2, payload2 = Brain._parse_result_payload('[{"a": 1}]')
+    assert text2 == '[{"a": 1}]'
+    assert payload2 is None
+
+
 def test_parse_result_payload_plain_text_fallback():
     text, payload = Brain._parse_result_payload("just plain text output")
     assert text == "just plain text output"

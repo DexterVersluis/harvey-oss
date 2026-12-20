@@ -228,6 +228,19 @@ async def test_claude_preflight_sends_no_prompt(state, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_claude_pause_from_an_earlier_process_clears_once_the_cli_passes(state):
+    """A CLI pause stored by an earlier run must not keep the dashboard
+    paused after the CLI is fixed and a new process starts."""
+    import json
+    await state.set_setting(brain_mod.BRAIN_STATUS_KEY, json.dumps(
+        {"provider": "claude", "status": "paused", "reason": "CLI lacks --safe-mode",
+         "kind": "setup"}))
+    assert await Brain(state).preflight() == ""
+    stored = json.loads(await state.get_setting(brain_mod.BRAIN_STATUS_KEY))
+    assert stored["status"] == "ok"
+
+
+@pytest.mark.asyncio
 async def test_codex_pause_is_sticky_until_the_login_or_cli_changes(state):
     import json
     brain = _codex_brain(state, [])

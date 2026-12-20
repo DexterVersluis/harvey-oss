@@ -1,7 +1,13 @@
 """The dashboard's warmup setup step: get TrulyInbox, connect it, or say you
 use another service. Either answer completes the step, so nobody is asked twice."""
 
+from pathlib import Path
+
 import pytest
+import yaml
+
+from harvey.config import HarveyConfig
+import harvey.config as config_module
 
 import harvey.dashboard as dash
 from harvey.integrations import trulyinbox as ti
@@ -11,6 +17,17 @@ from tests.test_dashboard_live_status import client, env  # noqa: F401  (fixture
 def _step(client):
     checks = client.get("/api/setup-status").json()["checks"]
     return next(c for c in checks if c["id"] == "warmup_service")
+
+
+@pytest.fixture(autouse=True)
+def _fictional_config(monkeypatch):
+    # The imported dashboard fixture isolates data/token paths, but a user's
+    # ignored local configuration may have no sender or a real sender. This
+    # test concerns the mocked warmup provider, never that ambient identity.
+    template = Path(__file__).resolve().parents[1] / "harvey.yaml"
+    config = HarveyConfig(**yaml.safe_load(template.read_text()))
+    config.persona.email = "sender@example.test"
+    monkeypatch.setattr(config_module, "load_config", lambda *a, **kw: config)
 
 
 @pytest.fixture(autouse=True)

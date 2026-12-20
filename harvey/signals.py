@@ -384,7 +384,22 @@ SIGNAL_CATALOG: list[dict] = [
         "cost_note": "free (site HTML)",
         "confidence_floor": 0.0,
     },
-]
+ ]
+
+# Evidence is validated and persisted only by the HR research collector.
+for _code, _label in (
+    ("HR_LEADERSHIP_CHANGE", "Senior HR leadership change"),
+    ("HR_PROCESS_INITIATIVE", "Employee HR process initiative"),
+    ("ORGANIZATIONAL_CHANGE", "Organizational change context"),
+):
+    SIGNAL_CATALOG.append({"code": _code, "label": _label,
+        "description": "Dated public evidence with an exact verified quote; not proof of buying intent. Undated, stale, future or customer-scope evidence is held.",
+        "category": "profile", "value_type": "text", "collector": "hr_research",
+        "cost_note": "Included: public sources and your configured model subscription; no new paid search account.",
+        "confidence_floor": 0.0})
+
+
+SIGNAL_CATALOG.append({"code": "FUNDING_GROWTH", "label": "Verified financing growth context", "description": "Dated source-verified equity, debt, warehouse or mixed financing. Growth context, not an HR change, hiring need or buying intent.", "category": "profile", "value_type": "text", "collector": "funding_intake", "cost_note": "Free: CRM read snapshot and public sources; no paid People lookup.", "confidence_floor": 0.0})
 
 
 async def seed_signal_catalog(state) -> int:

@@ -61,6 +61,39 @@ _HONORIFIC = re.compile(r"^(?:dr|mr|mrs|ms|miss|prof|rev|hon)\.?\s+", re.I)
 _CREDENTIAL = (r"(?:dds|dmd|md|do|dvm|od|phd|jd|esq|cpa|pe|ra|rn|np|pa|mba|ms|ma|"
                r"facs|fagd|ccc-slp|jr|sr|ii|iii|iv)")
 _CREDENTIAL_TAIL = re.compile(rf"(?:\s*,?\s+{_CREDENTIAL}\.?)+\s*$", re.I)
+# HR and general qualifications written after a name ("Ana Example FCIPD",
+# "Ana Example, SHRM-SCP"). Stripped only when written in capitals or after a
+# comma, so a family name that happens to match (Ma, Do) stays.
+_HR_CREDENTIALS = frozenset(
+    "cipd fcipd mcipd chcipd assoc sphr phr gphr aphr sphri phri shrm shrm-cp shrm-scp "
+    "chrl chrp chrm cphr mhrm hrmp cmgr fcmi mcmi cpp msc bsc ba ma mba phd cpa jd "
+    "acca aca fca cfa pmp jr sr ii iii iv".split()
+)
+
+
+def strip_name_credentials(name: str) -> str:
+    """Drop trailing qualifications from a person's name: "Ana Example FCIPD"
+    -> "Ana Example". The first word always stays."""
+    tokens = (name or "").replace("\xa0", " ").split()
+    stripped = False
+    while len(tokens) > 1:
+        raw = tokens[-1]
+        word = raw.strip(".,()")
+        after_comma = tokens[-2].endswith(",") or raw.startswith("(")
+        # "Ana MA" could be a family name in capitals; "Ana Example MA" isn't.
+        short_surname = len(tokens) == 2 and len(word) <= 3 and not after_comma
+        is_credential = word.lower() in _HR_CREDENTIALS and (word.isupper() or after_comma)
+        # "Assoc CIPD": the word before a stripped qualification.
+        is_prefix = stripped and word.lower() in ("assoc", "chartered")
+        if (is_credential and not short_surname) or is_prefix:
+            tokens.pop()
+            tokens[-1] = tokens[-1].rstrip(",")
+            stripped = True
+            continue
+        break
+    return " ".join(tokens)
+
+
 _NAME_TOKEN = re.compile(r"^[A-Z][a-z]+(?:[-'’][A-Z]?[a-z]+)*\.?$|^[A-Z]\.$|^[A-Z]$")
 
 

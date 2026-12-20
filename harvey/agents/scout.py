@@ -30,6 +30,7 @@ import json
 import logging
 import random
 import re
+import uuid
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, quote_plus, urlparse
 
@@ -141,6 +142,8 @@ class Scout:
         self.config = config
         self.env = env
         self.skills = ""
+        self.context_run_id = uuid.uuid4().hex
+        self._context_held = False
         self._queries_this_cycle = 0
         # In-memory dedup guards, reset each cycle.
         self._seen_prospect_keys: set[str] = set()
@@ -166,12 +169,13 @@ class Scout:
         prospects_found = 0
 
         # Each strategy is isolated so one failing does not abort the cycle.
-        strategies = []
+        strategies = [("context", self._prospect_via_context)]
         # Hunter first, if configured: real named people with a real
         # verification verdict beats a scrape guess, but the free tier's
         # monthly budget (HUNTER_MONTHLY_SEARCHES, 25 by default) is small —
         # self-skips once it's spent.
-        strategies.append(("hunter", self._prospect_via_hunter))
+        if not getattr(self.env, "context_dev_api_key", ""):
+            strategies.append(("hunter", self._prospect_via_hunter))
         # Backfill next: companies already on file (e.g. from `harvey
         # discover`) but with zero prospects. Scrapes each company's own
         # site directly, so it costs no search-query budget and isn't at
@@ -194,6 +198,8 @@ class Scout:
         for name, strategy in strategies:
             try:
                 prospects_found += await strategy()
+                if self._context_held:
+                    break  # no paid fallback after an uncertain Context outcome
             except Exception as e:
                 logger.warning(f"Scout: strategy '{name}' failed: {e}")
 
@@ -203,6 +209,21 @@ class Scout:
             details={"prospects_found": prospects_found},
         )
         logger.info(f"Scout: Found {prospects_found} new prospects this cycle.")
+
+    async def _store_prospect(self, prospect):
+        """Apply an explicit buyer policy at every strategy's final write.
+
+        Legacy owner-evidence/inbox behavior is retained unless an operator
+        configured title exclusions and its accompanying strict allowlist.
+        """
+        if getattr(self.config.icp, "excluded_titles", []) and not self._title_matches_icp(prospect.title):
+            return False
+        if getattr(self.config.icp, "require_hr_change", False):
+            from harvey.hr_research import eligible_company
+            if not await eligible_company(self.state, prospect.company_id, self.config):
+                return False
+        await self.state.add_prospect(prospect)
+        return True
 
     # ── Prospect dedup helpers ──
 
@@ -638,7 +659,9 @@ class Scout:
                 if await self._is_duplicate_prospect(prospect):
                     continue
 
-                await self.state.add_prospect(prospect)
+                if not await self._store_prospect(prospect):
+
+                    continue
                 self._remember_prospect(prospect)
                 count += 1
                 logger.info(
@@ -648,6 +671,83 @@ class Scout:
                 if count >= MAX_PROSPECTS_PER_CYCLE:
                     return count
 
+        return count
+
+    async def _prospect_via_context(self) -> int:
+        """FAST profiles for explicitly qualified, relationship-screened firms.
+
+        Country filters describe person residence, never employer geography.
+        No company is qualified from a natural-language search result alone.
+        """
+        if not getattr(self.env, "context_dev_api_key", ""):
+            return 0
+        from harvey.integrations.context_people import ContextPeople, ContextPeopleError
+
+        client = ContextPeople(self.state, self.env, self.context_run_id)
+        count = 0
+        companies = await self.state.companies_needing_prospects(limit=50)
+        for company in companies:
+            raw = await self.state.get_setting("context:qualified:" + company["id"])
+            try:
+                qualified = json.loads(raw or "null")
+            except ValueError:
+                continue
+            if not isinstance(qualified, dict) or qualified.get("approved") is not True:
+                continue
+            if qualified.get("relationships_screened") is not True or not qualified.get("source_urls"):
+                continue
+            domain = (company.get("domain") or "").lower().removeprefix("www.")
+            if qualified.get("domain") != domain or not domain:
+                continue
+            if getattr(self.config.icp, "require_hr_change", False):
+                from harvey.hr_research import eligible_company
+                if not await eligible_company(self.state, company["id"], self.config):
+                    continue
+            titles = list(dict.fromkeys(t.strip() for t in self.config.icp.titles if t.strip()))
+            if not titles:
+                continue  # no implicit fallback audience for charged lookup
+            query = f'Current roles at "{company["name"]}" ({domain}): ' + "; ".join(titles)
+            try:
+                page = await client.search(query)
+            except ContextPeopleError as exc:
+                self._context_held = True
+                logger.warning("Scout: Context stopped: %s", exc)
+                break
+            added = 0
+            for person in page["results"]:
+                role = person.get("role")
+                if not isinstance(role, dict) or not isinstance(role.get("company"), dict):
+                    continue
+                current_domain = str(role["company"].get("domain") or "").lower().removeprefix("www.").rstrip(".")
+                title = str(role.get("title") or "")
+                name = str(person.get("name") or "").strip().split(maxsplit=1)
+                if current_domain != domain or not self._title_matches_icp(title) or len(name) != 2:
+                    continue
+                profiles = person.get("profiles") or []
+                profile = next((p for p in profiles if isinstance(p,str) and p.startswith("https://www.linkedin.com/in/")), "")
+                prospect = Prospect(first_name=name[0], last_name=name[1], title=title,
+                    company=company["name"], company_id=company["id"],
+                    linkedin_url=profile, industry=company.get("industry") or "",
+                    source="context_people_fast", source_url=profile or company.get("source_url") or "",
+                    personalization_notes="Context current employer/title match; buyer authority and workflow need require human review. Person residence is not company geography.")
+                if not prospect.is_valid() or await self._is_duplicate_prospect(prospect):
+                    continue
+                prospect.email, prospect.email_status = await self._resolve_email(name[0],name[1],domain)
+                prospect.email_verified = prospect.email_status == "verified"
+                if not await self._store_prospect(prospect):
+                    continue
+                await self.state.set_setting("context:provenance:"+prospect.id, json.dumps({
+                    "request_id":page["request_id"],"profile":profile,
+                    "employer_domain":domain,"title":title,"person_residence":person.get("location"),
+                    "qualification":qualified,"email_source":"harvey_email_finder",
+                    "email_verification":prospect.email_status}))
+                self._remember_prospect(prospect)
+                count += 1
+                added += 1
+                if added >= MAX_CONTACTS_PER_COMPANY or count >= MAX_PROSPECTS_PER_CYCLE:
+                    break
+            if count >= MAX_PROSPECTS_PER_CYCLE:
+                break
         return count
 
     # ── Strategy 0: Known companies with zero prospects ──
@@ -702,7 +802,8 @@ class Scout:
                 logger.debug(f"mark_prospects_checked failed for {domain}: {e}")
 
             for prospect in contacts:
-                await self.state.add_prospect(prospect)
+                if not await self._store_prospect(prospect):
+                    continue
                 count += 1
                 logger.info(
                     f"Scout: Added {prospect.full_name()} ({prospect.title}) "
@@ -793,7 +894,9 @@ class Scout:
                         if await self._is_duplicate_prospect(prospect):
                             continue
 
-                        await self.state.add_prospect(prospect)
+                        if not await self._store_prospect(prospect):
+
+                            continue
                         self._remember_prospect(prospect)
                         count += 1
                         logger.info(
@@ -857,7 +960,9 @@ class Scout:
                 if await self._is_duplicate_prospect(prospect):
                     continue
 
-                await self.state.add_prospect(prospect)
+                if not await self._store_prospect(prospect):
+
+                    continue
                 self._remember_prospect(prospect)
                 count += 1
 
@@ -950,7 +1055,8 @@ class Scout:
 
         count = 0
         for prospect in scored_contacts:
-            await self.state.add_prospect(prospect)
+            if not await self._store_prospect(prospect):
+                continue
             count += 1
             logger.info(
                 f"Scout: Added {prospect.full_name()} ({prospect.title}) "
@@ -1174,6 +1280,11 @@ class Scout:
         """
         if not (first_name and last_name and domain):
             return "", "invalid"
+        if getattr(self.config.icp, "require_hr_change", False):
+            from harvey.hr_research import eligible_company
+            company = await self.state.get_company_by_domain(domain)
+            if not company or not await eligible_company(self.state, company.id, self.config):
+                return "", "invalid"
         # What the company's own site published: this person's exact address
         # if it's there, and the default to guess with when nothing is.
         evidence = getattr(self, "_site_evidence", {}).get(self._host(domain), {})
@@ -1919,7 +2030,8 @@ Respond ONLY with the JSON array."""
         scored = await self._score_contacts(all_contacts)
         count = 0
         for prospect in scored:
-            await self.state.add_prospect(prospect)
+            if not await self._store_prospect(prospect):
+                continue
             count += 1
             logger.info(
                 f"Scout: Added {prospect.full_name()} ({prospect.title}) "
@@ -2114,6 +2226,9 @@ Respond ONLY with the JSON array."""
         """
         if not title:
             return False
+        for excluded in getattr(self.config.icp, "excluded_titles", []):
+            if excluded.strip() and re.search(rf"(?<!\w){re.escape(excluded.strip())}(?!\w)", title, re.I):
+                return False
         if self.config.icp.titles:
             return people_mod.title_matches(title, self.config.icp.titles)
         # No explicit ICP titles → fall back to any senior title.

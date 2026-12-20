@@ -97,6 +97,7 @@
       <span class="status-dot stopped" id="header-dot"></span>
       <span id="header-status-text">Checking…</span>
     </div>
+    <div class="harvey-status" id="research-indicator" aria-live="polite"></div>
     <div class="foot-actions">
       <button class="icon-btn" id="theme-btn" onclick="cycleTheme()"
               title="Appearance: follows your system until you pick one">auto</button>
@@ -118,6 +119,7 @@
     </div>
   </div>
 
+  <div id="research-runtime" class="sig-group" aria-live="polite"></div>
   <div id="today-setup"></div>
 
   <div id="today-kpis"></div>
@@ -151,8 +153,8 @@
   <div class="section-head">
     <div>
       <h2>Signals</h2>
-      <p>Harvey proposes what it knows how to look for. You decide what actually
-         defines a good prospect &mdash; nothing is collected until you confirm it.</p>
+      <p>Choose the signals Harvey looks for. Open a company to see what Harvey found
+         and review its concepts.</p>
     </div>
   </div>
   <div id="signals-summary"></div>
@@ -258,6 +260,7 @@
     </div>
     <div class="page-actions" id="outbox-actions"></div>
   </div>
+  <div id="outbox-mailbox-filter" class="toolbar"></div>
   <div id="outbox-banner"></div>
   <div id="outbox-desk"></div>
   <div id="outbox-list"></div>
@@ -266,6 +269,7 @@
 <!-- Conversations -->
 <div id="conversations" class="section">
   <div class="section-head"><div><h2>Conversations</h2><p>Every reply, and how Harvey handled it.</p></div></div>
+  <div id="conversation-mailbox-filter" class="toolbar"></div>
   <div id="conversations-list"></div>
 </div>
 
@@ -291,12 +295,36 @@
   <div class="subhead">Sending</div>
   <div id="sending-mode-card"></div>
 
-  <div class="subhead">Email provider <span class="hint">Active: <b id="active-provider">…</b> &middot; set <code>channels.email.provider</code> in <code>harvey.yaml</code> to gmail, microsoft, smtp or instantly</span></div>
+  <div class="subhead">Mailboxes <button class="btn btn-secondary btn-sm" onclick="editMailbox(null)">Add mailbox</button></div>
+  <div class="mailbox-routing"><p><b>All active senders, every campaign.</b> Gmail-hosted recipients use a Gmail sender; Microsoft-hosted recipients use a Microsoft 365 sender. Other hosts use the shared pool. Follow-ups and replies keep their original sender.</p><p class="muted">The overall limit is <b id="mailbox-global-limit">—</b> emails a day, shared across accounts. Per-mailbox limits and warmup still apply. A failed inbox check can hold all outgoing mail so replies and opt-outs are not missed.</p></div>
+  <div id="mailboxes-list" aria-live="polite"></div>
+  <form id="mailbox-form" class="card mailbox-form" onsubmit="saveMailbox(event)" hidden>
+    <h3 id="mailbox-form-title">Add mailbox</h3>
+    <div class="form-row">
+      <div class="form-group"><label class="form-label" for="mailbox-label">Mailbox label</label><input id="mailbox-label" class="form-input" required maxlength="120" placeholder="Sales Gmail 1"></div>
+      <div class="form-group"><label class="form-label" for="mailbox-provider">Email provider</label><select id="mailbox-provider" class="form-input"><option value="gmail">Gmail / Google Workspace</option><option value="microsoft">Microsoft 365</option></select></div>
+    </div>
+    <div class="form-row">
+      <div class="form-group"><label class="form-label" for="mailbox-email">Sending address</label><input id="mailbox-email" class="form-input" type="email" required autocomplete="off" placeholder="sales@example.com"><p class="field-help">Connect with this exact account. To change its address, add a new mailbox.</p></div>
+      <div class="form-group"><label class="form-label" for="mailbox-display_name">Sender name</label><input id="mailbox-display_name" class="form-input" maxlength="120" placeholder="Your name"></div>
+    </div>
+    <div class="form-group"><label class="form-label" for="mailbox-signature">Email signature</label><textarea id="mailbox-signature" class="form-input" rows="3" maxlength="2000" placeholder="Name and role"></textarea></div>
+    <div class="form-row">
+      <div class="form-group"><label class="form-label" for="mailbox-max_daily_sends">Mailbox daily limit</label><input id="mailbox-max_daily_sends" class="form-input" type="number" min="1" max="10000" required value="50"></div>
+      <div class="form-group"><label class="form-label" for="mailbox-warmup_start">Warmup started</label><input id="mailbox-warmup_start" class="form-input" type="date"><p class="field-help">Leave blank if you have not set a warmup start date.</p></div>
+    </div>
+    <label class="check-line"><input id="mailbox-enabled" type="checkbox" checked> Include this mailbox in every campaign once connected</label>
+    <details class="more-fields"><summary>Use a different local connection profile</summary><div class="form-group"><label class="form-label" for="mailbox-auth_profile">Connection profile</label><input id="mailbox-auth_profile" class="form-input" placeholder="SALES" autocomplete="off"><p class="field-help">Leave blank to use the Gmail or Microsoft connection settings below. A named profile can use a different Microsoft tenant. Enter no passwords or tokens here.</p></div></details>
+    <p id="mailbox-form-message" class="mailbox-error" role="alert"></p>
+    <div class="page-actions"><button id="mailbox-save" class="btn btn-primary" type="submit">Save mailbox</button><button class="btn btn-secondary" type="button" onclick="closeMailboxForm()">Cancel</button></div>
+  </form>
+
+  <div class="subhead">Provider connection settings <span class="hint">Legacy provider: <b id="active-provider">…</b> &middot; set <code>channels.email.provider</code> in <code>harvey.yaml</code> to gmail, microsoft, smtp or instantly</span></div>
   <div class="card">
     <div class="settings-row">
       <div>
         <h3>Gmail / Google Workspace <span class="tag accent">Recommended</span> <span id="gmail-status" class="email-tag"></span></h3>
-        <p class="desc">Use a mailbox on a dedicated secondary domain. Create an OAuth client (type "Desktop app") in Google Cloud Console → Gmail API, paste the id and secret, save, then run <code>harvey gmail auth</code>.</p>
+        <p class="desc">Use a mailbox on a dedicated secondary domain. Create an OAuth client (type "Desktop app") in Google Cloud Console → Gmail API, paste the id and secret, save, then connect each Gmail mailbox above.</p>
       </div>
       <div class="fields">
         <div class="form-group"><label class="form-label" for="gmail-id">Client ID</label>
@@ -347,7 +375,7 @@
     <div class="settings-row">
       <div>
         <h3>Microsoft 365 / Outlook <span id="m365-status" class="email-tag"></span></h3>
-        <p class="desc">Microsoft turned off password sign-in for IMAP, so Outlook mailboxes connect with OAuth. In <a href="https://entra.microsoft.com" target="_blank" rel="noopener noreferrer">Entra</a> → App registrations, register an app for your organization only and add the redirect URI <code>http://localhost:8766</code> as "Public client/native". Paste both IDs here, save, then run <code>harvey microsoft auth</code>. No client secret is needed.</p>
+        <p class="desc">Microsoft turned off password sign-in for IMAP, so Outlook mailboxes connect with OAuth. In <a href="https://entra.microsoft.com" target="_blank" rel="noopener noreferrer">Entra</a> → App registrations, register an app for your organization only and add the redirect URI <code>http://localhost:8766</code> as "Public client/native". Paste both IDs here, save, then connect each Microsoft 365 mailbox above. No client secret is needed.</p>
       </div>
       <div class="fields">
         <div class="form-group"><label class="form-label" for="m365-client">Application (client) ID</label>
@@ -560,6 +588,7 @@
 </main>
 </div>
 
+<script src="/static/mailboxes.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

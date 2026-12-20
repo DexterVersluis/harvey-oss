@@ -11,7 +11,7 @@ import yaml
 from harvey.textio import read_user_text
 from dotenv import load_dotenv
 from pydantic import (
-    BaseModel, PrivateAttr, TypeAdapter, ValidationError, field_validator, model_validator,
+    BaseModel, ConfigDict, PrivateAttr, TypeAdapter, ValidationError, field_validator, model_validator,
 )
 
 from harvey.paths import PROJECT_ROOT
@@ -60,6 +60,8 @@ class ICPConfig(BaseModel):
     industries: list[str]
     company_size: str
     titles: list[str]
+    excluded_titles: list[str] = []
+    require_hr_change: bool = False
     geography: list[str]
     # Role keywords that indicate a company is in-market right now (a company
     # hiring a "Head of Growth" is buying growth tooling). Empty → falls back
@@ -163,6 +165,26 @@ class SendWindowConfig(BaseModel):
     end: str = "17:00"
     weekdays_only: bool = True     # Monday to Friday, in every country
     recipient_timezone: bool = True
+    # A zone for recipients known only by a country with several zones and
+    # no main one (the US): {"US": "America/Chicago"}. Without it they get
+    # usage.quiet_hours.timezone, which suits only an operator in that country.
+    country_zones: dict[str, str] = {}
+
+    @field_validator("country_zones", mode="before")
+    @classmethod
+    def _valid_country_zones(cls, v):
+        import pytz
+        out = {}
+        for code, zone in (v or {}).items():
+            key = str(code).strip().upper()
+            key = {"UK": "GB", "USA": "US"}.get(key, key)
+            if key not in pytz.country_timezones:
+                raise ValueError(f"send_window.country_zones: '{code}' is not a country code.")
+            if zone not in pytz.country_timezones[key]:
+                raise ValueError(
+                    f"send_window.country_zones: '{zone}' is not a time zone in {key}.")
+            out[key] = zone
+        return out
 
     @field_validator("start", "end", mode="before")
     @classmethod
@@ -611,6 +633,9 @@ class HarveyConfig(BaseModel):
 
 
 class EnvConfig(BaseModel):
+    # Environment inputs may contain credentials or mistaken pasted secrets.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     instantly_api_key: str = ""
     # Discovery providers
     dataforseo_login: str = ""
@@ -619,6 +644,51 @@ class EnvConfig(BaseModel):
     linkedin_email: str = ""
     linkedin_password: str = ""
     hunter_api_key: str = ""
+    context_dev_api_key: str = ""
+    context_dev_run_credits: int = 200
+    context_dev_daily_credits: int = 200
+    context_dev_total_credits: int = 200
+    context_dev_source_daily_credits: int = 6
+    context_dev_source_searches: int = 3
+    context_dev_source_scrapes: int = 3
+    hr_research_daily_companies: int = 3
+    hr_research_daily_concepts: int = 3
+    hr_research_company_searches: int = 1
+    hr_research_company_scrapes: int = 1
+    hr_research_cover_query_lanes: bool = False
+    hr_research_product_grounded_concepts: bool = False
+
+    @field_validator(
+        "context_dev_run_credits",
+        "context_dev_daily_credits",
+        "context_dev_total_credits",
+        "context_dev_source_daily_credits",
+    )
+    @classmethod
+    def _context_credit_limit(cls, value):
+        if not 1 <= value <= 100000:
+            raise ValueError("Context credit limits must be from 1 to 100000")
+        return value
+
+    @field_validator(
+        "context_dev_source_searches",
+        "context_dev_source_scrapes",
+        "hr_research_daily_companies",
+        "hr_research_daily_concepts",
+    )
+    @classmethod
+    def _research_count_limit(cls, value):
+        if not 1 <= value <= 100:
+            raise ValueError("Research count limits must be from 1 to 100")
+        return value
+
+    @field_validator("hr_research_company_searches", "hr_research_company_scrapes")
+    @classmethod
+    def _research_company_limit(cls, value):
+        if not 1 <= value <= 3:
+            raise ValueError("Per-company research limits must be from 1 to 3")
+        return value
+
     serper_api_key: str = ""
     scavio_api_key: str = ""
     tinyfish_api_key: str = ""
@@ -638,6 +708,14 @@ class EnvConfig(BaseModel):
     # Microsoft 365 (channels.email.provider: microsoft)
     m365_client_id: str = ""
     m365_tenant_id: str = ""
+    m365_loopback_port: int = 8766
+
+    @field_validator("m365_loopback_port", mode="before")
+    @classmethod
+    def _m365_loopback_port(cls, value):
+        from harvey.integrations.microsoft import validate_loopback_port
+        return validate_loopback_port(value)
+
     # Optional: only used when compliance.precleared.enabled is true.
     precleared_api_key: str = ""
 
@@ -737,6 +815,25 @@ def load_env() -> EnvConfig:
         linkedin_email=os.getenv("LINKEDIN_EMAIL", "").strip(),
         linkedin_password=os.getenv("LINKEDIN_PASSWORD", "").strip(),
         hunter_api_key=os.getenv("HUNTER_API_KEY", "").strip(),
+        context_dev_api_key=os.getenv("CONTEXT_DEV_API_KEY", "").strip(),
+        context_dev_run_credits=os.getenv("CONTEXT_DEV_RUN_CREDITS", "200"),
+        context_dev_daily_credits=os.getenv("CONTEXT_DEV_DAILY_CREDITS", "200"),
+        context_dev_total_credits=os.getenv("CONTEXT_DEV_TOTAL_CREDITS", "200"),
+        context_dev_source_daily_credits=os.getenv(
+            "CONTEXT_DEV_SOURCE_DAILY_CREDITS", "6"
+        ),
+        context_dev_source_searches=os.getenv("CONTEXT_DEV_SOURCE_SEARCHES", "3"),
+        context_dev_source_scrapes=os.getenv("CONTEXT_DEV_SOURCE_SCRAPES", "3"),
+        hr_research_daily_companies=os.getenv("HR_RESEARCH_DAILY_COMPANIES", "3"),
+        hr_research_daily_concepts=os.getenv("HR_RESEARCH_DAILY_CONCEPTS", "3"),
+        hr_research_company_searches=os.getenv("HR_RESEARCH_COMPANY_SEARCHES", "1"),
+        hr_research_company_scrapes=os.getenv("HR_RESEARCH_COMPANY_SCRAPES", "1"),
+        hr_research_cover_query_lanes=os.getenv(
+            "HR_RESEARCH_COVER_QUERY_LANES", "false"
+        ),
+        hr_research_product_grounded_concepts=os.getenv(
+            "HR_RESEARCH_PRODUCT_GROUNDED_CONCEPTS", "false"
+        ),
         serper_api_key=os.getenv("SERPER_API_KEY", "").strip(),
         scavio_api_key=os.getenv("SCAVIO_API_KEY", "").strip(),
         tinyfish_api_key=os.getenv("TINYFISH_API_KEY", "").strip(),
@@ -754,6 +851,7 @@ def load_env() -> EnvConfig:
         imap_password=os.getenv("IMAP_PASSWORD", "").strip(),
         m365_client_id=os.getenv("M365_CLIENT_ID", "").strip(),
         m365_tenant_id=os.getenv("M365_TENANT_ID", "").strip(),
+        m365_loopback_port=os.getenv("M365_LOOPBACK_PORT", ""),
         precleared_api_key=os.getenv("PRECLEARED_API_KEY", "").strip(),
     )
     return env

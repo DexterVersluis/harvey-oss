@@ -179,3 +179,17 @@ def test_opted_out_and_unreachable_people_are_never_asked_to_be_sent(client, env
     _prospect(env, "p2", "b@acme.test", email_status="guess", status="queued")
     _campaign(env, "c1", ["p1", "p2"])
     assert "Open Campaigns" not in client.get("/api/live-status").json()["next"]
+
+
+def test_businesses_research_already_handled_count_as_checked(client, env):
+    # Contact-finding never ran on any of these (no prospects_checked_at).
+    for cid in ("found", "parked", "nothing"):
+        _company(env, cid, cid + ".test", profiled=True)
+    _sql(env, "INSERT INTO prospects (id, company_id, first_name, last_name, email, "
+              "email_status, status, company) VALUES ('p1', 'found', 'Ann', 'Example', "
+              "'ann@found.test', 'verified', 'new', 'Found')")
+    _sql(env, "INSERT INTO settings (key, value) VALUES (?, ?)",
+         ("outbox_handoff:parked.test:bo example", json.dumps({"status": "unverified"})))
+    step = _step(client.get("/api/live-status").json(), "Find emails")
+    assert (step["done"], step["total"]) == (2, 3)
+    assert step["detail"].startswith("2 of 3 checked")

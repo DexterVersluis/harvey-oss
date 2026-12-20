@@ -1,11 +1,9 @@
 """Tests for configuration loading."""
 
-import tempfile
-import os
 
-import yaml
+import pytest
 
-from harvey.config import HarveyConfig, EnvConfig, load_env
+from harvey.config import HarveyConfig, EnvConfig
 
 
 def test_config_from_dict():
@@ -60,3 +58,28 @@ def test_offer_config_defaults():
     assert config.product.offer.goal == "book_call"
     assert config.product.offer.booking_method == "calendar_link"
     assert config.product.offer.meeting_duration == "15 minutes"
+
+
+def test_expanded_research_limits_validate_and_hide_invalid_inputs():
+    from harvey.config import EnvConfig
+    from pydantic import ValidationError
+
+    assert EnvConfig().context_dev_total_credits == 200
+    assert (
+        EnvConfig(
+            context_dev_total_credits=5000,
+            context_dev_source_daily_credits=100,
+            hr_research_daily_companies=20,
+            hr_research_daily_concepts=10,
+        ).hr_research_daily_companies
+        == 20
+    )
+    for fields in (
+        {"context_dev_total_credits": 0},
+        {"context_dev_total_credits": 100001},
+        {"hr_research_company_searches": 4},
+        {"context_dev_source_daily_credits": "fictional-secret-invalid"},
+    ):
+        with pytest.raises(ValidationError) as error:
+            EnvConfig(**fields)
+        assert "fictional-secret-invalid" not in str(error.value)
