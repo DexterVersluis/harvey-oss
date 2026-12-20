@@ -39,6 +39,9 @@ ERROR_BACKOFF_CAP = 900
 # between one stuck agent and Harvey freezing for hours with no agent
 # knowing it's dead — found in production after exactly that happened.
 CYCLE_TIMEOUT_SECONDS = 600
+# Reading websites rides along a cycle; it must never use up the cycle's
+# time, or reading replies is cut off and nothing is sent that cycle.
+PROFILE_TIMEOUT_SECONDS = 240
 
 # Cap on a single quiet-hours sleep chunk. See the quiet-hours block in
 # heartbeat() for why this exists — a system sleep/wake cycle during one
@@ -176,6 +179,20 @@ async def decide_next_action(
     return action
 
 
+async def _bounded_profile(state, config):
+    """run_profile_stage within PROFILE_TIMEOUT_SECONDS. A batch that takes
+    longer stops there (its run is closed); what was read is kept and the
+    rest is read on a later cycle."""
+    try:
+        return await asyncio.wait_for(
+            run_profile_stage(state, limit=25, config=config),
+            timeout=PROFILE_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.info(f"profile: stopped after {PROFILE_TIMEOUT_SECONDS}s; "
+                    "the rest is read on a later cycle.")
+        return None
+
+
 async def _run_agents(tasks: list) -> dict:
     """Run (name, coroutine) pairs in parallel; return {name: outcome}.
 
@@ -215,6 +232,13 @@ async def _interruptible_sleep(seconds: float, stop_event: asyncio.Event) -> boo
 
     Returns True if a shutdown was requested during the sleep.
     """
+    from harvey import dry_run
+
+    if dry_run.active():
+        # A dry run is one cycle: where Harvey would sleep, it stops.
+        logger.info("Dry run: one cycle done; nothing was sent. Stopping.")
+        stop_event.set()
+        return True
     try:
         await asyncio.wait_for(stop_event.wait(), timeout=seconds)
         return True
@@ -245,8 +269,11 @@ async def record_send_phase(state, held_reason: str):
         logger.warning(f"Couldn't record the send hold: {e}")
 
 
-async def heartbeat(stop_event: asyncio.Event | None = None):
-    """Harvey's main loop. Wakes up, decides, acts, sleeps. Repeat."""
+async def heartbeat(stop_event: asyncio.Event | None = None, send_only_mode: bool = False):
+    """Harvey's main loop. Wakes up, decides, acts, sleeps. Repeat.
+
+    send_only_mode: every cycle only reads replies and sends what was
+    approved; no prospecting, writing or profiling."""
     if stop_event is None:
         stop_event = asyncio.Event()
 
@@ -289,6 +316,9 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
     writer = Writer(brain, state, config, env)
     sender = Sender(brain, state, config, env)
     handler = Handler(brain, state, config, env)
+    sender.multi_mode = handler.multi_mode = bool(await state.list_mailboxes())
+    if hasattr(sender, "mailboxes") and hasattr(handler, "mailboxes"):
+        handler.mailboxes = sender.mailboxes
     analyst = Analyst(state)
 
     interval = config.usage.heartbeat_interval_minutes * 60
@@ -296,6 +326,7 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
     consecutive_errors = 0
 
     while not stop_event.is_set():
+        sender.multi_mode = handler.multi_mode = bool(await state.list_mailboxes())
         try:
             # 0. Approval or autopilot, as the config file says now: the
             # dashboard can switch it while Harvey runs.
@@ -305,7 +336,8 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             # zones, quiet hours only stop prospecting and writing: a cycle
             # still reads replies and sends what's due (sends_through_quiet_hours).
             quiet = in_quiet_hours(config)
-            send_only = quiet and sender.is_native and sends_through_quiet_hours(config)
+            send_only = (quiet and sender.is_native and sends_through_quiet_hours(config)) or (
+                send_only_mode and sender.is_native)
             if quiet and not send_only:
                 sleep_for = seconds_until_quiet_hours_end(config)
                 logger.info(f"Quiet hours. Sleeping for {sleep_for // 60} minutes.")
@@ -328,8 +360,8 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             # Quiet hours wake only for cold email that can go now: due,
             # inside its recipient's window, not held by a cap or a pause.
             # Replies wait for the operator's hours, as they always have.
-            sender.cold_only = send_only
-            if send_only and not await sender.cold_due_in_window():
+            sender.cold_only = send_only and quiet
+            if send_only and quiet and not await sender.cold_due_in_window():
                 logger.info(
                     f"Quiet hours. No cold email can go now; checking again in "
                     f"{config.usage.heartbeat_interval_minutes} minutes."
@@ -368,9 +400,13 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
 
             # 4. Decide what to do (in quiet hours: only read replies and send)
             if send_only:
-                logger.info("Quiet hours: reading replies, then sending what's due "
+                logger.info(("Send-only: " if send_only_mode and not quiet else "Quiet hours: ")
+                            + "reading replies, then sending what's due "
                             "in recipients' own time zones.")
-                summary = {}
+                # Send-only outside quiet hours still profiles new companies:
+                # free HTTP reads, no model call.
+                summary = ({"unprofiled": (await state.get_state_summary()).get("unprofiled", 0)}
+                           if send_only_mode and not quiet else {})
                 action = "quiet_hours_send"
             else:
                 logger.info("Checking pipeline state...")
@@ -417,9 +453,20 @@ async def heartbeat(stop_event: asyncio.Event | None = None):
             # Claude budget the rest of this loop is rationing — and it is what
             # turns a name and a domain into something worth writing about.
             if summary.get("unprofiled", 0):
-                tasks.append(("profile", run_profile_stage(state, limit=25, config=config)))
+                tasks.append(("profile", _bounded_profile(state, config)))
 
             outcomes = await _run_agents(tasks)
+
+            # Follow-ups are drafted when due, with what's new since, and only
+            # after this cycle's replies were all read: someone who just
+            # answered gets no draft. Each goes to the Outbox for review.
+            if send_only_mode and not quiet and all(
+                    outcomes.get(n) is True for n, _ in tasks if n in REPLY_READERS):
+                from harvey.follow_ups import draft_due
+                try:
+                    await draft_due(state, config)
+                except Exception as e:
+                    logger.error(f"Follow-ups: drafting failed: {e}")
 
             # Phase 2: send — only after every reply-reading task this cycle
             # finished reading and handling replies (it returns True; a
@@ -510,7 +557,7 @@ def _needs_setup() -> bool:
     return False
 
 
-async def _run_with_signals():
+async def _run_with_signals(send_only_mode=False):
     """Run the heartbeat with SIGINT/SIGTERM wired to a graceful shutdown."""
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -529,13 +576,16 @@ async def _run_with_signals():
             # Windows / non-main-thread fallback
             signal.signal(sig, lambda s, f: _request_shutdown(signal.Signals(s).name))
 
-    await heartbeat(stop_event)
+    await heartbeat(stop_event, send_only_mode=send_only_mode)
 
 
-def main():
+def main(send_only_mode=False):
     """Entry point."""
-    # Check for first-time setup
-    if _needs_setup():
+    from harvey import dry_run
+
+    # Check for first-time setup. A dry run goes ahead with the template
+    # config: it is how a new operator sees a cycle before setting up.
+    if _needs_setup() and not dry_run.active():
         if not sys.stdin.isatty():
             # Started by the dashboard or a service: nobody can answer the wizard.
             print("Harvey isn't set up yet. Run `harvey setup` in a terminal first.")
@@ -555,7 +605,7 @@ def main():
         sys.exit(1)
     write_pid_file()
     try:
-        asyncio.run(_run_with_signals())
+        asyncio.run(_run_with_signals(send_only_mode))
     except KeyboardInterrupt:
         logger.info("Goodbye.")
     finally:

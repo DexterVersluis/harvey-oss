@@ -56,6 +56,11 @@ class InstantlyClient:
         params: dict | None = None,
     ) -> dict | list | None:
         """Make an authenticated request with retries, backoff, and validation."""
+        from harvey import dry_run
+
+        if dry_run.active() and method.upper() != "GET":
+            logger.info(f"Dry run: skipped Instantly {method} {endpoint}")
+            return None
         if not self.api_key:
             logger.error("Instantly API key is not configured.")
             return None

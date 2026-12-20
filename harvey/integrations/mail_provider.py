@@ -118,6 +118,27 @@ class MailProvider(ABC):
 
     name: str = "base"
 
+    def __init_subclass__(cls, **kwargs):
+        # Every provider's send_email refuses during a dry run, whatever
+        # path reached it (see harvey/dry_run.py).
+        super().__init_subclass__(**kwargs)
+        send = cls.__dict__.get("send_email")
+        if send is None or getattr(send, "_dry_run_guarded", False):
+            return
+
+        import functools
+
+        @functools.wraps(send)
+        async def guarded(self, *args, **kw):
+            from harvey import dry_run
+
+            if dry_run.active():
+                raise dry_run.DryRunBlocked(dry_run.REASON)
+            return await send(self, *args, **kw)
+
+        guarded._dry_run_guarded = True
+        cls.send_email = guarded
+
     @abstractmethod
     def is_configured(self) -> bool:
         """Whether required credentials are present (no network)."""
