@@ -67,30 +67,32 @@ def _entry_id(entry, page: int) -> str:
 TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0)
 
 
-def _load_token() -> dict | None:
+def _load_token(path=None) -> dict | None:
+    token_file = path or TOKEN_FILE
     try:
-        if TOKEN_FILE.is_file():
-            data = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
+        if token_file.is_file():
+            if path is not None:
+                from harvey.private_files import read_private_json
+                data=read_private_json(token_file)
+            else:
+                data = json.loads(token_file.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("refresh_token"):
                 return data
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, ValueError) as e:
         logger.warning(f"Could not read Gmail token file: {e}")
     return None
 
 
-def _save_token(data: dict):
-    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    TOKEN_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    try:
-        TOKEN_FILE.chmod(0o600)
-    except OSError:
-        pass
+def _save_token(data: dict, path=None):
+    from harvey.private_files import write_private_json
+    write_private_json(path or TOKEN_FILE,data)
 
 
 class GmailProvider(MailProvider):
     name = "gmail"
 
-    def __init__(self, config, env):
+    def __init__(self, config, env, *, token_file=None):
+        self.token_file = token_file
         self.config = config
         self.client_id = getattr(env, "gmail_client_id", "")
         self.client_secret = getattr(env, "gmail_client_secret", "")
@@ -110,14 +112,27 @@ class GmailProvider(MailProvider):
         self._verify_week = False      # list the week once more after a full read
         self._pending: tuple | None = None
 
-    def is_configured(self) -> bool:
-        return bool(self.client_id and self.client_secret and _load_token())
+    def _load_token(self):
+        return _load_token(self.token_file) if self.token_file is not None else _load_token()
 
-    async def _token(self) -> str | None:
+    def _save_token(self,data):
+        return _save_token(data,self.token_file) if self.token_file is not None else _save_token(data)
+
+    def is_configured(self) -> bool:
+        return bool(self.client_id and self.client_secret and self._load_token())
+
+    async def _token(self):
+        if self.token_file is None:
+            return await self._refresh_token()
+        from harvey.private_files import token_refresh_lock
+        async with token_refresh_lock(self.token_file):
+            return await self._refresh_token()
+
+    async def _refresh_token(self) -> str | None:
         """Valid access token, refreshing via the stored refresh token."""
         if self._access_token and time.time() < self._access_expires - 60:
             return self._access_token
-        stored = _load_token()
+        stored = self._load_token()
         if not stored:
             self._token_problem = "not signed in to Gmail. Run 'harvey gmail auth'."
             logger.error("Gmail: " + self._token_problem)
@@ -535,7 +550,7 @@ class GmailProvider(MailProvider):
     async def test_connection(self) -> tuple[bool, str]:
         if not self.client_id or not self.client_secret:
             return False, "GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET missing from .env"
-        if not _load_token():
+        if not self._load_token():
             return False, "Not authorized yet — run 'harvey gmail auth'"
         data = await self._request("GET", "/profile")
         if data and data.get("emailAddress"):
@@ -543,7 +558,7 @@ class GmailProvider(MailProvider):
         return False, "Token refresh or profile fetch failed"
 
 
-def run_auth_flow(client_id: str, client_secret: str) -> bool:
+def run_auth_flow(client_id: str, client_secret: str, *, token_file=None, quiet=False) -> bool:
     """One-time OAuth (installed-app loopback). Blocks until the browser
     round-trip completes; stores the refresh token for GmailProvider."""
     import http.server
@@ -593,7 +608,8 @@ def run_auth_flow(client_id: str, client_secret: str) -> bool:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
 
-    print(f"\n  Opening browser for Google sign-in...\n  {auth_url}\n")
+    if not quiet:
+        print("\n  Opening browser for Google sign-in...\n")
     webbrowser.open(auth_url)
     if not done.wait(timeout=300):
         server.shutdown()
@@ -613,14 +629,15 @@ def run_auth_flow(client_id: str, client_secret: str) -> bool:
         "redirect_uri": redirect_uri,
     }, timeout=30)
     if resp.status_code != 200:
-        print(f"  Token exchange failed ({resp.status_code}): {resp.text[:200]}")
+        print(f"  Token exchange failed ({resp.status_code})")
         return False
     data = resp.json()
     if not data.get("refresh_token"):
         print("  Google returned no refresh token. Remove Harvey from your"
               " account's third-party access list and retry.")
         return False
-    _save_token({
+    save = (lambda data: _save_token(data,token_file)) if token_file is not None else _save_token
+    save({
         "refresh_token": data["refresh_token"],
         "scope": data.get("scope", SCOPE),
         "obtained_at": int(time.time()),

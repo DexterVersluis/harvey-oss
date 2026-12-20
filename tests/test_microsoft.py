@@ -24,6 +24,7 @@ class Graph:
         self.inbox = []
         self.fail = {}          # (method, path suffix) -> status
         self.drafts = 0
+        self.conversations = {}  # conversationId -> its messages (GET /me/messages)
         self.pages = {}         # inbox page number -> httpx.Response, or a dict
                                 # merged into that page's normal JSON body
 
@@ -47,6 +48,13 @@ class Graph:
                 "internetMessageId": f"<draft{self.drafts}@sender.example>",
                 "conversationId": "conv1",
             })
+        if path.endswith("/createReply") and path.split("/")[-2] in self.conversations:
+            return httpx.Response(400, json={"error": {
+                "code": "ErrorInvalidOperation",
+                "message": "ConversationId isn't supported in the context of this operation."}})
+        if path == "/v1.0/me/messages" and method == "GET":
+            conv = request.url.params.get("$filter", "").split("'")[1]
+            return httpx.Response(200, json={"value": self.conversations.get(conv, [])})
         if path.endswith("/createReply"):
             self.drafts += 1
             return httpx.Response(201, json={
@@ -542,3 +550,46 @@ async def test_bad_later_page_holds_sends_and_handles_nothing(graph, tmp_path, o
     assert not await state.is_reply_processed("m3")
     assert (await state.get_prospect(pid)).status == "contacted"
     assert len(await state.get_outbox(status="approved")) == 1
+
+
+
+@pytest.mark.parametrize("folder", ["mailFolders('inbox')", "mailFolders%28%27inbox%27%29"])
+def test_graphs_own_key_form_next_link_is_accepted(folder):
+    from harvey.integrations.microsoft import _checked_next_link
+    link = f"https://graph.microsoft.com/v1.0/me/{folder}/messages?%24skip=50"
+    assert _checked_next_link(link) == link
+    with pytest.raises(GraphError):
+        _checked_next_link(f"https://graph.microsoft.com/v1.0/me/{folder}/messages/m1/send?x=1")
+
+
+@pytest.mark.asyncio
+async def test_follow_up_on_a_conversation_id_replies_to_its_newest_message(graph):
+    # A follow-up carries the conversationId stored when the first email was
+    # sent; createReply refuses that, so the newest message is answered.
+    graph.conversations["AAQk-conv=="] = [
+        {"id": "AAMk-first", "isDraft": False, "sentDateTime": "2026-11-17T09:00:00Z"},
+        {"id": "AAMk-draft", "isDraft": True, "sentDateTime": None},
+        {"id": "AAMk-second", "isDraft": False, "sentDateTime": "2026-11-20T09:00:00Z"},
+    ]
+    result = await provider(graph).send_email(
+        "jane@acme.com", "Re: booking", "Bumping this.", thread_ref="AAQk-conv==",
+    )
+    assert result.ok and result.message_id == "<reply1@sender.example>"
+    calls = graph.calls()
+    assert ("POST", "/v1.0/me/messages/AAQk-conv==/createReply") in calls
+    assert ("POST", "/v1.0/me/messages/AAMk-second/createReply") in calls
+    assert ("POST", "/v1.0/me/messages") not in calls   # threaded, not sent as new
+    [lookup] = [r for r in graph.requests if r.method == "GET" and r.url.path == "/v1.0/me/messages"]
+    assert lookup.url.params["$filter"] == "conversationId eq 'AAQk-conv=='"
+    assert "$orderby" not in lookup.url.params
+    [patch] = [json.loads(r.content) for r in graph.requests if r.method == "PATCH"]
+    assert patch["toRecipients"][0]["emailAddress"]["address"] == "jane@acme.com"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_conversation_is_sent_unthreaded(graph):
+    graph.conversations["AAQk-empty=="] = []
+    result = await provider(graph).send_email(
+        "jane@acme.com", "Re: booking", "Bumping this.", thread_ref="AAQk-empty==",
+    )
+    assert result.ok and ("POST", "/v1.0/me/messages") in graph.calls()

@@ -26,6 +26,7 @@ import base64
 import hashlib
 import http.server
 import json
+import re
 import logging
 import secrets
 import socket
@@ -74,24 +75,25 @@ class GraphError(RuntimeError):
     pass
 
 
-def _load_token() -> dict | None:
+def _load_token(path=None) -> dict | None:
+    token_file = path or TOKEN_FILE
     try:
-        if TOKEN_FILE.is_file():
-            data = json.loads(TOKEN_FILE.read_text(encoding="utf-8"))
+        if token_file.is_file():
+            if path is not None:
+                from harvey.private_files import read_private_json
+                data=read_private_json(token_file)
+            else:
+                data = json.loads(token_file.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("refresh_token"):
                 return data
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, ValueError) as e:
         logger.warning(f"Could not read Microsoft token file: {e}")
     return None
 
 
-def _save_token(data: dict):
-    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    TOKEN_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    try:
-        TOKEN_FILE.chmod(0o600)
-    except OSError:
-        pass
+def _save_token(data: dict, path=None):
+    from harvey.private_files import write_private_json
+    write_private_json(path or TOKEN_FILE,data)
 
 
 def _token_url(tenant: str) -> str:
@@ -101,7 +103,8 @@ def _token_url(tenant: str) -> str:
 class MicrosoftProvider(MailProvider):
     name = "microsoft"
 
-    def __init__(self, config, env, transport=None):
+    def __init__(self, config, env, transport=None, *, token_file=None):
+        self.token_file = token_file
         self.config = config
         self.client_id = getattr(env, "m365_client_id", "")
         self.tenant = getattr(env, "m365_tenant_id", "") or "organizations"
@@ -110,18 +113,31 @@ class MicrosoftProvider(MailProvider):
         self._access_expires = 0.0
         self._me = ""
 
+    def _load_token(self):
+        return _load_token(self.token_file) if self.token_file is not None else _load_token()
+
+    def _save_token(self,data):
+        return _save_token(data,self.token_file) if self.token_file is not None else _save_token(data)
+
     def is_configured(self) -> bool:
-        return bool(self.client_id and _load_token())
+        return bool(self.client_id and self._load_token())
 
     def _client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(timeout=TIMEOUT, transport=self._transport)
 
-    async def _token(self) -> str:
+    async def _token(self):
+        if self.token_file is None:
+            return await self._refresh_token()
+        from harvey.private_files import token_refresh_lock
+        async with token_refresh_lock(self.token_file):
+            return await self._refresh_token()
+
+    async def _refresh_token(self) -> str:
         """Valid access token. Microsoft rotates the refresh token on every
         use, so the new one is saved each time."""
         if self._access_token and time.time() < self._access_expires - 60:
             return self._access_token
-        stored = _load_token()
+        stored = self._load_token()
         if not stored:
             raise GraphError("not authorized. Run 'harvey microsoft auth'.")
         try:
@@ -141,7 +157,7 @@ class MicrosoftProvider(MailProvider):
             )
         data = resp.json()
         if data.get("refresh_token"):
-            _save_token({**stored, "refresh_token": data["refresh_token"],
+            self._save_token({**stored, "refresh_token": data["refresh_token"],
                          "refreshed_at": int(time.time())})
         self._access_token = data.get("access_token", "")
         self._access_expires = time.time() + float(data.get("expires_in", 3600))
@@ -234,9 +250,7 @@ class MicrosoftProvider(MailProvider):
             await self._check_identity()
             if thread_ref:
                 try:
-                    draft = await self._request(
-                        "POST", f"/me/messages/{thread_ref}/createReply"
-                    )
+                    draft = await self._create_reply(thread_ref)
                     await self._request("PATCH", f"/me/messages/{draft['id']}", json=content)
                 except GraphError as e:
                     # Their message is gone (deleted/moved): send unthreaded.
@@ -257,6 +271,38 @@ class MicrosoftProvider(MailProvider):
             message_id=draft.get("internetMessageId", ""),
             thread_ref=draft.get("conversationId", ""),
         )
+
+    async def _create_reply(self, thread_ref: str) -> dict:
+        """createReply on the message ``thread_ref`` names. A follow-up's
+        thread_ref is the conversationId Harvey stored when it sent the first
+        email (the sent item's own id isn't known after /send), which
+        createReply refuses ("ConversationId isn't supported"); then it
+        replies to the newest message in that conversation instead."""
+        try:
+            return await self._request("POST", f"/me/messages/{thread_ref}/createReply")
+        except GraphError as e:
+            if "ConversationId" not in str(e):
+                raise
+            latest = await self._latest_in_conversation(thread_ref)
+            if not latest:
+                raise
+            return await self._request("POST", f"/me/messages/{latest}/createReply")
+
+    async def _latest_in_conversation(self, conversation_id: str) -> str:
+        """The Graph id of the newest sent or received message in a
+        conversation, or "". Filtered on conversationId alone (an $orderby on
+        another property makes Graph refuse the filter), sorted here."""
+        quoted = conversation_id.replace("'", "''")
+        page = await self._request("GET", "/me/messages", params={
+            "$filter": f"conversationId eq '{quoted}'",
+            "$select": "id,isDraft,sentDateTime,receivedDateTime",
+            "$top": "50",
+        })
+        items = [m for m in page.get("value") or []
+                 if isinstance(m, dict) and m.get("id") and not m.get("isDraft")]
+        items.sort(key=lambda m: str(m.get("sentDateTime") or m.get("receivedDateTime") or ""),
+                   reverse=True)
+        return items[0]["id"] if items else ""
 
     async def _delete_draft(self, draft_id: str):
         try:
@@ -359,7 +405,7 @@ class MicrosoftProvider(MailProvider):
     async def test_connection(self) -> tuple[bool, str]:
         if not self.client_id:
             return False, "M365_CLIENT_ID missing from .env"
-        if not _load_token():
+        if not self._load_token():
             return False, "Not authorized yet — run 'harvey microsoft auth'"
         try:
             me = await self._check_identity()
@@ -386,6 +432,9 @@ def _checked_next_link(link) -> str:
     except (httpx.InvalidURL, ValueError) as e:
         raise GraphError(f"@odata.nextLink rejected: {e}") from e
     path = url.raw_path.split(b"?", 1)[0].decode("ascii", "replace")
+    # Graph writes the folder in key form in its own links: mailFolders('inbox'),
+    # sometimes percent-encoded. Only that exact segment is normalised.
+    path = re.sub(r"(?i)/mailFolders(?:\('inbox'\)|%28%27inbox%27%29)/", "/mailFolders/inbox/", path)
     if (
         url.scheme != "https"
         or url.host != GRAPH_HOST
@@ -415,12 +464,29 @@ class _LoopbackServerV6(_LoopbackServer):
     address_family = socket.AF_INET6
 
 
-def run_auth_flow(client_id: str, tenant: str = "") -> bool:
+def validate_loopback_port(value) -> int:
+    """Accept only a fixed local TCP port; never a host or redirect URL."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return LOOPBACK_PORT
+    if isinstance(value, bool) or not (
+        isinstance(value, int) or
+        (isinstance(value, str) and value.strip().isascii() and value.strip().isdigit())
+    ):
+        raise ValueError("M365_LOOPBACK_PORT must be an integer from 1024 to 65535")
+    port = int(value)
+    if not 1024 <= port <= 65535:
+        raise ValueError("M365_LOOPBACK_PORT must be an integer from 1024 to 65535")
+    return port
+
+
+def run_auth_flow(client_id: str, tenant: str = "", *, token_file=None, quiet=False,
+                  loopback_port=LOOPBACK_PORT) -> bool:
     """One-time sign-in (authorization code + PKCE, loopback redirect).
     Blocks until the browser round-trip completes."""
     import threading
     import urllib.parse
 
+    loopback_port = validate_loopback_port(loopback_port)
     if not client_id:
         print("  Set M365_CLIENT_ID (and M365_TENANT_ID) in .env first.")
         print("  (entra.microsoft.com → App registrations → New registration)")
@@ -429,7 +495,7 @@ def run_auth_flow(client_id: str, tenant: str = "") -> bool:
 
     state = secrets.token_urlsafe(16)
     verifier, challenge = _pkce_pair()
-    redirect_uri = f"http://localhost:{LOOPBACK_PORT}"
+    redirect_uri = f"http://localhost:{loopback_port}"
     auth_url = f"{LOGIN}/{tenant}/oauth2/v2.0/authorize?" + urllib.parse.urlencode({
         "client_id": client_id,
         "response_type": "code",
@@ -466,15 +532,16 @@ def run_auth_flow(client_id: str, tenant: str = "") -> bool:
     # "localhost" is both 127.0.0.1 and ::1, and browsers differ in which
     # they try: listen on both (loopback only), or the redirect can land on
     # the one nobody is listening to.
-    servers = [_LoopbackServer(("127.0.0.1", LOOPBACK_PORT), Handler)]
+    servers = [_LoopbackServer(("127.0.0.1", loopback_port), Handler)]
     try:
-        servers.append(_LoopbackServerV6(("::1", LOOPBACK_PORT), Handler))
+        servers.append(_LoopbackServerV6(("::1", loopback_port), Handler))
     except OSError:
         pass  # no IPv6 loopback on this machine
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    print(f"\n  Opening browser for Microsoft sign-in...\n  {auth_url}\n")
+    if not quiet:
+        print("\n  Opening browser for Microsoft sign-in...\n")
     webbrowser.open(auth_url)
     finished = done.wait(timeout=300)
     for server in servers:
@@ -497,13 +564,14 @@ def run_auth_flow(client_id: str, tenant: str = "") -> bool:
         "scope": SCOPE,
     }, timeout=30)
     if resp.status_code != 200:
-        print(f"  Token exchange failed ({resp.status_code}): {resp.text[:300]}")
+        print(f"  Token exchange failed ({resp.status_code})")
         return False
     data = resp.json()
     if not data.get("refresh_token"):
         print("  Microsoft returned no refresh token (offline_access missing?).")
         return False
-    _save_token({
+    save = (lambda data: _save_token(data,token_file)) if token_file is not None else _save_token
+    save({
         "refresh_token": data["refresh_token"],
         "tenant": tenant,
         "scope": data.get("scope", SCOPE),
