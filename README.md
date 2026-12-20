@@ -78,7 +78,7 @@ domain's reputation.
 **1. Install**
 
 ```bash
-git clone <repo-url> harvey     # the link you were given
+git clone https://github.com/DexterVersluis/harvey-oss.git harvey
 cd harvey
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
@@ -260,7 +260,7 @@ Profiling and outbox draining ride along on **every** cycle regardless, because 
 ### Easiest: let Claude set it up
 
 ```bash
-git clone <repo-url> harvey
+git clone https://github.com/DexterVersluis/harvey-oss.git harvey
 cd harvey
 claude
 ```
@@ -301,7 +301,7 @@ above on macOS or Windows. On a remote Linux host, reach the dashboard through
 an SSH tunnel rather than exposing its port to the network.
 
 ```bash
-git clone <repo-url> harvey
+git clone https://github.com/DexterVersluis/harvey-oss.git harvey
 cd harvey
 
 # Create the credentials file only if you do not already have one.
