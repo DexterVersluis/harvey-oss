@@ -21,13 +21,18 @@ BASE = "4237f07f5873e270c362b43aec76e60fc4faa9cf"
 
 def baseline_module(tmp_path):
     repo = Path(__file__).parent.parent
-    source = subprocess.run(
+    found = subprocess.run(
         ["git", "show", BASE + ":harvey/state.py"],
         cwd=repo,
-        check=True,
         capture_output=True,
         text=True,
-    ).stdout
+    )
+    if found.returncode != 0:
+        # A shallow clone or a download without history: the pre-mailbox
+        # state.py these upgrade tests start from isn't there. CI fetches
+        # full history (fetch-depth: 0), so it always runs them.
+        pytest.skip("needs git history back to upstream " + BASE[:7])
+    source = found.stdout
     path = tmp_path / "baseline_state.py"
     path.write_text(source)
     return path

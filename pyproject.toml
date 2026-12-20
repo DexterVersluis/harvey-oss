@@ -30,6 +30,8 @@ dependencies = [
     "aiosqlite>=0.19,<1",
     "pydantic>=2.5,<3",
     "pytz>=2024.1",
+    # zoneinfo has no time-zone database of its own on Windows or slim images.
+    "tzdata>=2024.1",
     "fastapi>=0.115,<1",
     "uvicorn>=0.34,<1",
 ]
